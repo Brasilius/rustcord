@@ -53,12 +53,21 @@ impl User {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MentionUser {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DmChannel {
     pub id: String,
     pub name: String,
     pub is_group: bool,
     pub recipient_ids: Vec<String>,
+    #[serde(default)]
+    pub recipients: Vec<MentionUser>,
     pub status: OnlineStatus,
     pub unread: bool,
 }
@@ -126,6 +135,13 @@ pub struct MediaAttachment {
     pub is_gif: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyReference {
+    pub message_id: String,
+    pub author_name: String,
+    pub content_preview: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
@@ -135,7 +151,9 @@ pub struct Message {
     pub content: String,
     pub timestamp: String,
     pub edited: bool,
-    pub reply_to: Option<String>,
+    pub reply_to: Option<ReplyReference>,
+    #[serde(default)]
+    pub mentions: Vec<MentionUser>,
     #[serde(default)]
     pub media: Vec<MediaAttachment>,
 }

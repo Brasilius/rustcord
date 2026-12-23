@@ -1,12 +1,12 @@
 # additional-features
 
--[ ]implementing @ functionality
--[ ]implementing reply functionality
--[ ]image/gif repair
+-[x]implementing @ functionality
+-[x]implementing reply functionality
+-[x]image/gif repair
 
 ## implementing @ functionality
 other users are reporting that @ is not working as intended - it is not latching onto an actual user name and is failing to actually ping the other users. please implement @ functionality
--[ ]implement @ functionality such that the end command can be guessed via tapping tab 
+-[x]implement @ functionality such that the end command can be guessed via tapping tab 
 
 ## implementing reply 
 replies are not visible in the TUI at all - when a user replies to a message, the TUI user cannot actually see the message they are referring too. 

@@ -12,7 +12,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::model::MediaAttachment;
+use crate::model::{MediaAttachment, MentionUser};
 
 pub const DISCORD_API_BASE: &str = "https://discord.com/api/v9";
 pub const DISCORD_GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=9&encoding=json";
@@ -232,6 +232,74 @@ pub fn sanitize_text_message(content: &str, attachment_count: usize) -> Option<S
     }
 }
 
+/// Replaces Discord user mention tokens (`<@123>` / `<@!123>`) with readable `@DisplayName`
+/// using the message's `mentions` list and any known-user lookup map.
+pub fn format_incoming_mentions(
+    content: &str,
+    mentions: &[MentionUser],
+    known_users: Option<&std::collections::HashMap<String, MentionUser>>,
+) -> String {
+    let mut out = content.to_string();
+    for m in mentions {
+        let display = format!("@{}", m.display_name);
+        out = out
+            .replace(&format!("<@{}>", m.id), &display)
+            .replace(&format!("<@!{}>", m.id), &display);
+    }
+    if let Some(map) = known_users {
+        // Resolve any remaining `<@id>` tokens from our cached roster.
+        let mut result = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(start) = rest.find("<@") {
+            result.push_str(&rest[..start]);
+            let after = &rest[start + 2..];
+            if let Some(end) = after.find('>') {
+                let raw_id = after[..end].trim_start_matches('!');
+                if !raw_id.is_empty() && raw_id.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Some(u) = map.get(raw_id) {
+                        result.push('@');
+                        result.push_str(&u.display_name);
+                    } else {
+                        result.push_str(&rest[start..start + 2 + end + 1]);
+                    }
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+            result.push_str("<@");
+            rest = after;
+        }
+        result.push_str(rest);
+        return result;
+    }
+    out
+}
+
+/// Truncates a reply preview string onto a single clean line.
+pub fn format_reply_preview(raw: &str, attachment_count: usize, max_chars: usize) -> String {
+    let collapsed: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let base = if collapsed.is_empty() {
+        if attachment_count > 0 {
+            format!("[{attachment_count} attachment(s)]")
+        } else {
+            "[message]".to_string()
+        }
+    } else {
+        collapsed
+    };
+    let count = base.chars().count();
+    if count > max_chars {
+        let mut s: String = base.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    } else {
+        base
+    }
+}
+
 pub fn format_discord_timestamp(iso: &str) -> String {
     chrono::DateTime::parse_from_rfc3339(iso)
         .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
@@ -241,6 +309,20 @@ pub fn format_discord_timestamp(iso: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_incoming_user_mentions_and_reply_previews() {
+        let mentions = vec![MentionUser {
+            id: "123456789".into(),
+            username: "alex_rs".into(),
+            display_name: "Alex".into(),
+        }];
+        let rendered = format_incoming_mentions("hey <@123456789> and <@!123456789>!", &mentions, None);
+        assert_eq!(rendered, "hey @Alex and @Alex!");
+
+        let preview = format_reply_preview("line one\n  line two   very long text here", 0, 18);
+        assert_eq!(preview, "line one line two…");
+    }
 
     #[test]
     fn omits_standalone_gifs_but_preserves_text() {

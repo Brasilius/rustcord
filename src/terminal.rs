@@ -69,7 +69,8 @@ pub struct KittyGraphics;
 
 impl KittyGraphics {
     pub const QR_IMAGE_ID: u32 = 4242;
-    pub const MEDIA_IMAGE_ID: u32 = 4243;
+    pub const MEDIA_IMAGE_BASE_ID: u32 = 4300;
+    pub const MAX_MEDIA_SLOTS: usize = 8;
 
     /// Transmits a PNG image via chunked base64 APC sequences (`<= 4096` bytes/chunk)
     /// and displays it positioned at `(col, row)` fitted within `cols x rows` cells.
@@ -126,6 +127,18 @@ impl KittyGraphics {
     }
 }
 
+/// One Kitty Graphics media tile placement (supports multiple visible images at once).
+#[derive(Debug, Clone)]
+pub struct MediaGraphicsPlacement {
+    pub cache_key: String,
+    pub frame_idx: usize,
+    pub png_bytes: Vec<u8>,
+    pub col: u16,
+    pub row: u16,
+    pub cols: u16,
+    pub rows: u16,
+}
+
 /// Manages Ratatui terminal lifecycle including Kitty/Ghostty keyboard protocol
 /// and tear-free synchronized output.
 pub struct TuiTerminal {
@@ -134,8 +147,7 @@ pub struct TuiTerminal {
     keyboard_enhanced: bool,
     qr_visible_on_gpu: bool,
     last_qr_placement: Option<(String, u16, u16, u16, u16)>,
-    media_visible_on_gpu: bool,
-    last_media_placement: Option<(String, usize, u16, u16, u16, u16)>,
+    last_media_placements: Vec<(u32, String, usize, u16, u16, u16, u16)>,
 }
 
 impl TuiTerminal {
@@ -167,8 +179,7 @@ impl TuiTerminal {
             keyboard_enhanced,
             qr_visible_on_gpu: false,
             last_qr_placement: None,
-            media_visible_on_gpu: false,
-            last_media_placement: None,
+            last_media_placements: Vec::new(),
         })
     }
 
@@ -223,39 +234,64 @@ impl TuiTerminal {
         Ok(())
     }
 
-    pub fn draw_media_graphics(
+    pub fn sync_media_graphics(
         &mut self,
-        cache_key: &str,
-        frame_idx: usize,
-        png_bytes: &[u8],
-        col: u16,
-        row: u16,
-        cols: u16,
-        rows: u16,
+        placements: &[MediaGraphicsPlacement],
     ) -> io::Result<()> {
-        let placement = (cache_key.to_string(), frame_idx, col, row, cols, rows);
-        if self.last_media_placement.as_ref() == Some(&placement) && self.media_visible_on_gpu {
+        let desired: Vec<(u32, String, usize, u16, u16, u16, u16)> = placements
+            .iter()
+            .take(KittyGraphics::MAX_MEDIA_SLOTS)
+            .enumerate()
+            .map(|(i, p)| {
+                (
+                    KittyGraphics::MEDIA_IMAGE_BASE_ID + i as u32,
+                    p.cache_key.clone(),
+                    p.frame_idx,
+                    p.col,
+                    p.row,
+                    p.cols,
+                    p.rows,
+                )
+            })
+            .collect();
+
+        if self.last_media_placements == desired {
             return Ok(());
         }
-        KittyGraphics::render_png(
-            self.terminal.backend_mut(),
-            KittyGraphics::MEDIA_IMAGE_ID,
-            png_bytes,
-            col,
-            row,
-            cols,
-            rows,
-        )?;
-        self.media_visible_on_gpu = true;
-        self.last_media_placement = Some(placement);
+
+        // Clear any previously active slots beyond the new count.
+        for old in &self.last_media_placements {
+            if !desired.iter().any(|d| d.0 == old.0) {
+                KittyGraphics::clear_image(self.terminal.backend_mut(), old.0)?;
+            }
+        }
+
+        // Render only slots whose image, animation frame, or geometry changed.
+        for (idx, item) in desired.iter().enumerate() {
+            let unchanged = self.last_media_placements.get(idx) == Some(item);
+            if !unchanged {
+                let p = &placements[idx];
+                KittyGraphics::render_png(
+                    self.terminal.backend_mut(),
+                    item.0,
+                    &p.png_bytes,
+                    p.col,
+                    p.row,
+                    p.cols,
+                    p.rows,
+                )?;
+            }
+        }
+
+        self.last_media_placements = desired;
         Ok(())
     }
 
     pub fn clear_media_graphics(&mut self) -> io::Result<()> {
-        if self.media_visible_on_gpu {
-            KittyGraphics::clear_image(self.terminal.backend_mut(), KittyGraphics::MEDIA_IMAGE_ID)?;
-            self.media_visible_on_gpu = false;
-            self.last_media_placement = None;
+        if !self.last_media_placements.is_empty() {
+            for old in self.last_media_placements.drain(..) {
+                KittyGraphics::clear_image(self.terminal.backend_mut(), old.0)?;
+            }
         }
         Ok(())
     }

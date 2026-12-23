@@ -3,10 +3,12 @@ use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::discord::{format_incoming_mentions, format_reply_preview};
 use crate::media::{DecodedMedia, demo_animated_preview};
 use crate::model::{
     ActiveChat, AppEvent, AuthState, Channel, ChannelKind, DmChannel, Guild, MediaAttachment,
-    Member, Message, OnlineStatus, User, VoiceConnectionState, VoiceParticipant, VoiceStatePayload,
+    Member, MentionUser, Message, OnlineStatus, ReplyReference, User, VoiceConnectionState,
+    VoiceParticipant, VoiceStatePayload,
 };
 use crate::qr::QrGraphic;
 use crate::state::{PersistedState, SavedChatPlacement, SavedFocus};
@@ -177,6 +179,14 @@ pub struct SearchMatch {
     pub target: SearchTarget,
 }
 
+/// Tracks active Tab-cycling state for `@` mention autocomplete in Chat Compose mode.
+#[derive(Debug, Clone)]
+pub struct MentionTabState {
+    pub start_char: usize,
+    pub matches: Vec<MentionUser>,
+    pub idx: usize,
+}
+
 /// Flattened row inside the bottom-left Servers bento box.
 #[derive(Debug, Clone)]
 pub enum ServerRow {
@@ -211,6 +221,7 @@ pub enum AppAction {
     SendMessage {
         channel_id: String,
         content: String,
+        reply_to_message_id: Option<String>,
     },
     JoinVoice {
         guild_id: String,
@@ -256,6 +267,8 @@ pub struct App {
     pub dms: Vec<DmChannel>,
     pub guilds: Vec<Guild>,
     pub messages_by_channel: HashMap<String, Vec<Message>>,
+    /// Global cache of user_id -> MentionUser for reliable `@` resolution & display.
+    pub known_users: HashMap<String, MentionUser>,
     /// channel_id -> list of participants in that voice channel
     pub voice_participants: HashMap<String, Vec<VoiceParticipant>>,
 
@@ -267,9 +280,15 @@ pub struct App {
     pub selected_member: usize,
     pub active_chat: Option<ActiveChat>,
     pub chat_scroll: usize,
+    pub visible_chat_rows: usize,
+    pub selected_chat_msg: Option<usize>,
     pub highlighted_message_id: Option<String>,
+    pub replying_to: Option<ReplyReference>,
     pub input_buffer: String,
     pub input_cursor: usize,
+    pub mention_tab: Option<MentionTabState>,
+    /// Explicit `(token_without_at, user_id)` mappings recorded via Tab completion.
+    pub pending_mentions: Vec<(String, String)>,
 
     // Voice & right-panel mode
     pub voice_state: VoiceConnectionState,
@@ -290,7 +309,7 @@ pub struct App {
     // Search popup (`Shift + S`)
     pub search_popup: SearchPopupState,
 
-    // Image & GIF support (default OFF, toggled via `Shift + P`)
+    // Image & GIF support (global toggle, default OFF, toggled via `Shift + P`)
     pub media_enabled: bool,
     pub media_cache: HashMap<String, Arc<DecodedMedia>>,
     pub media_loading: HashSet<String>,
@@ -338,6 +357,7 @@ impl App {
             dms: Vec::new(),
             guilds: Vec::new(),
             messages_by_channel: HashMap::new(),
+            known_users: HashMap::new(),
             voice_participants: HashMap::new(),
             focus: initial_focus,
             chat_composing: false,
@@ -346,9 +366,14 @@ impl App {
             selected_member: 0,
             active_chat: None,
             chat_scroll: 0,
+            visible_chat_rows: 16,
+            selected_chat_msg: None,
             highlighted_message_id: None,
+            replying_to: None,
             input_buffer: String::new(),
             input_cursor: 0,
+            mention_tab: None,
+            pending_mentions: Vec::new(),
             voice_state: VoiceConnectionState::Disconnected,
             members_view: MembersView::ServerMembers,
             local_audio_level: 0.0,
@@ -423,6 +448,107 @@ impl App {
         self.audio_menu.open || self.audio_levels_menu.open || self.search_popup.open
     }
 
+    fn record_user(&mut self, id: String, username: String, display_name: String) {
+        if id.is_empty() {
+            return;
+        }
+        self.known_users.insert(
+            id.clone(),
+            MentionUser {
+                id,
+                username,
+                display_name,
+            },
+        );
+    }
+
+    fn index_known_users_from_state(&mut self) {
+        if let Some(me) = self.current_user.clone() {
+            self.record_user(me.id.clone(), me.username.clone(), me.display_name().to_string());
+        }
+        let dms = self.dms.clone();
+        for dm in dms {
+            for r in dm.recipients {
+                self.record_user(r.id, r.username, r.display_name);
+            }
+        }
+        let guilds = self.guilds.clone();
+        for g in guilds {
+            for m in g.members {
+                self.record_user(m.user_id, m.username, m.display_name);
+            }
+        }
+    }
+
+    /// Hydrates missing reply previews (via `message_id` lookup) and resolves any
+    /// remaining `<@USER_ID>` mention tokens in messages using `known_users`.
+    fn hydrate_channel_messages(&mut self, channel_id: &str) {
+        // First pass: index authors & mentioned users from messages.
+        if let Some(msgs) = self.messages_by_channel.get(channel_id) {
+            let mut to_record = Vec::new();
+            for m in msgs {
+                for mu in &m.mentions {
+                    to_record.push(mu.clone());
+                }
+                if !self.known_users.contains_key(&m.author_id) {
+                    to_record.push(MentionUser {
+                        id: m.author_id.clone(),
+                        username: m.author_name.clone(),
+                        display_name: m.author_name.clone(),
+                    });
+                }
+            }
+            for u in to_record {
+                self.record_user(u.id, u.username, u.display_name);
+            }
+        }
+
+        // Snapshot message lookup for resolving missing reply previews.
+        let msg_lookup: HashMap<String, (String, String)> = self
+            .messages_by_channel
+            .get(channel_id)
+            .map(|list| {
+                list.iter()
+                    .map(|m| {
+                        (
+                            m.id.clone(),
+                            (
+                                m.author_name.clone(),
+                                format_reply_preview(&m.content, m.media.len(), 90),
+                            ),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let known = &self.known_users;
+        if let Some(msgs) = self.messages_by_channel.get_mut(channel_id) {
+            for m in msgs.iter_mut() {
+                if m.content.contains("<@") {
+                    m.content = format_incoming_mentions(&m.content, &m.mentions, Some(known));
+                }
+                if let Some(reply) = m.reply_to.as_mut() {
+                    if reply.content_preview.is_empty() || reply.author_name.is_empty() {
+                        if let Some((author, preview)) = msg_lookup.get(&reply.message_id) {
+                            if reply.author_name.is_empty() {
+                                reply.author_name = author.clone();
+                            }
+                            if reply.content_preview.is_empty() {
+                                reply.content_preview = preview.clone();
+                            }
+                        } else if reply.content_preview.is_empty() {
+                            reply.content_preview = "[original message not loaded]".to_string();
+                        }
+                    } else if reply.content_preview.contains("<@") {
+                        reply.content_preview =
+                            format_incoming_mentions(&reply.content_preview, &[], Some(known));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn load_demo_workspace(&mut self) {
         self.demo_mode = true;
         self.screen = Screen::Main;
@@ -439,7 +565,12 @@ impl App {
                 id: "dm_alex".into(),
                 name: "Alex".into(),
                 is_group: false,
-                recipient_ids: vec!["u_alex".into()],
+                recipient_ids: vec!["100001".into()],
+                recipients: vec![MentionUser {
+                    id: "100001".into(),
+                    username: "alex_rs".into(),
+                    display_name: "Alex".into(),
+                }],
                 status: OnlineStatus::Online,
                 unread: true,
             },
@@ -447,7 +578,24 @@ impl App {
                 id: "dm_core".into(),
                 name: "Rust TUI Squad".into(),
                 is_group: true,
-                recipient_ids: vec!["u_alex".into(), "u_maya".into(), "u_kai".into()],
+                recipient_ids: vec!["100001".into(), "100002".into(), "100003".into()],
+                recipients: vec![
+                    MentionUser {
+                        id: "100001".into(),
+                        username: "alex_rs".into(),
+                        display_name: "Alex".into(),
+                    },
+                    MentionUser {
+                        id: "100002".into(),
+                        username: "maya".into(),
+                        display_name: "Maya".into(),
+                    },
+                    MentionUser {
+                        id: "100003".into(),
+                        username: "kai_dev".into(),
+                        display_name: "Kai".into(),
+                    },
+                ],
                 status: OnlineStatus::Online,
                 unread: false,
             },
@@ -455,7 +603,12 @@ impl App {
                 id: "dm_maya".into(),
                 name: "Maya".into(),
                 is_group: false,
-                recipient_ids: vec!["u_maya".into()],
+                recipient_ids: vec!["100002".into()],
+                recipients: vec![MentionUser {
+                    id: "100002".into(),
+                    username: "maya".into(),
+                    display_name: "Maya".into(),
+                }],
                 status: OnlineStatus::Idle,
                 unread: false,
             },
@@ -504,25 +657,25 @@ impl App {
                         status: OnlineStatus::Online,
                     },
                     Member {
-                        user_id: "u_alex".into(),
+                        user_id: "100001".into(),
                         display_name: "Alex".into(),
                         username: "alex_rs".into(),
                         status: OnlineStatus::Online,
                     },
                     Member {
-                        user_id: "u_maya".into(),
+                        user_id: "100002".into(),
                         display_name: "Maya".into(),
                         username: "maya".into(),
                         status: OnlineStatus::Idle,
                     },
                     Member {
-                        user_id: "u_kai".into(),
+                        user_id: "100003".into(),
                         display_name: "Kai".into(),
                         username: "kai_dev".into(),
                         status: OnlineStatus::Dnd,
                     },
                     Member {
-                        user_id: "u_sam".into(),
+                        user_id: "100004".into(),
                         display_name: "Sam".into(),
                         username: "sam".into(),
                         status: OnlineStatus::Offline,
@@ -557,7 +710,7 @@ impl App {
                         status: OnlineStatus::Online,
                     },
                     Member {
-                        user_id: "u_kai".into(),
+                        user_id: "100003".into(),
                         display_name: "Kai".into(),
                         username: "kai_dev".into(),
                         status: OnlineStatus::Online,
@@ -570,7 +723,7 @@ impl App {
             "vc_lounge".into(),
             vec![
                 VoiceParticipant {
-                    user_id: "u_alex".into(),
+                    user_id: "100001".into(),
                     display_name: "Alex".into(),
                     self_mute: false,
                     self_deaf: false,
@@ -579,7 +732,7 @@ impl App {
                     speaking: true,
                 },
                 VoiceParticipant {
-                    user_id: "u_maya".into(),
+                    user_id: "100002".into(),
                     display_name: "Maya".into(),
                     self_mute: true,
                     self_deaf: false,
@@ -596,37 +749,48 @@ impl App {
                 Message {
                     id: "m1".into(),
                     channel_id: "c_general".into(),
-                    author_id: "u_alex".into(),
+                    author_id: "100001".into(),
                     author_name: "Alex".into(),
-                    content: "Welcome to rustcord — Shift+←/→ switches boxes, Enter in Chat composes.".into(),
+                    content: "Welcome to rustcord — type @al + Tab in Compose to ping users!".into(),
                     timestamp: "15:20".into(),
                     edited: false,
                     reply_to: None,
+                    mentions: Vec::new(),
                     media: Vec::new(),
                 },
                 Message {
                     id: "m2".into(),
                     channel_id: "c_general".into(),
-                    author_id: "u_maya".into(),
+                    author_id: "100002".into(),
                     author_name: "Maya".into(),
-                    content: "Press Shift+S to search the focused box, Shift+O for audio volume levels, Shift+A for mic/speaker devices.".into(),
+                    content: "Press Shift+P to view all images/GIFs currently visible in chat, and [/] to cycle.".into(),
                     timestamp: "15:22".into(),
                     edited: false,
                     reply_to: None,
-                    media: Vec::new(),
+                    mentions: Vec::new(),
+                    media: vec![MediaAttachment {
+                        url: "demo://wave1.gif".into(),
+                        filename: "wave1.gif".into(),
+                        is_gif: true,
+                    }],
                 },
                 Message {
                     id: "m3".into(),
                     channel_id: "c_general".into(),
-                    author_id: "u_kai".into(),
+                    author_id: "100003".into(),
                     author_name: "Kai".into(),
-                    content: "Check out this animated demo preview! (Press Shift+P to toggle images & GIFs)".into(),
+                    content: "Replying directly with full preview visible — press 'r' on a message to reply!".into(),
                     timestamp: "15:25".into(),
                     edited: false,
-                    reply_to: Some("Maya".into()),
+                    reply_to: Some(ReplyReference {
+                        message_id: "m2".into(),
+                        author_name: "Maya".into(),
+                        content_preview: "Press Shift+P to view all images/GIFs currently visible in chat, and [/] to cycle.".into(),
+                    }),
+                    mentions: Vec::new(),
                     media: vec![MediaAttachment {
-                        url: "demo://wave.gif".into(),
-                        filename: "wave.gif".into(),
+                        url: "demo://wave2.gif".into(),
+                        filename: "wave2.gif".into(),
                         is_gif: true,
                     }],
                 },
@@ -638,21 +802,27 @@ impl App {
             vec![Message {
                 id: "m_dm1".into(),
                 channel_id: "dm_alex".into(),
-                author_id: "u_alex".into(),
+                author_id: "100001".into(),
                 author_name: "Alex".into(),
                 content: "Hey! Ready to hop in Voice Lounge?".into(),
                 timestamp: "15:18".into(),
                 edited: false,
                 reply_to: None,
+                mentions: Vec::new(),
                 media: Vec::new(),
             }],
         );
 
         self.media_cache.insert(
-            "demo://wave.gif".into(),
-            Arc::new(demo_animated_preview("demo://wave.gif", "wave.gif")),
+            "demo://wave1.gif".into(),
+            Arc::new(demo_animated_preview("demo://wave1.gif", "wave1.gif")),
+        );
+        self.media_cache.insert(
+            "demo://wave2.gif".into(),
+            Arc::new(demo_animated_preview("demo://wave2.gif", "wave2.gif")),
         );
 
+        self.index_known_users_from_state();
         let _ = self.restore_saved_placement();
         if self.active_chat.is_none() {
             self.active_chat = Some(ActiveChat::GuildChannel {
@@ -663,13 +833,11 @@ impl App {
             });
         }
         self.status_message =
-            "Demo mode — Shift+←/→: boxes | Shift+S: search | Shift+O: levels | Shift+P: media"
+            "Demo mode — Shift+←/→: boxes | Enter: compose (@+Tab) | r: reply | Shift+P: media"
                 .into();
         self.status_is_error = false;
     }
 
-    /// Restores previously saved guild expansion, DM selection, focus, and active chat.
-    /// Returns any network load/subscribe actions required for the restored chat.
     fn restore_saved_placement(&mut self) -> Vec<AppAction> {
         let mut actions = Vec::new();
         let saved = self.saved_state.clone();
@@ -734,7 +902,6 @@ impl App {
                             channel_id: channel_id.clone(),
                             channel_name: ch_name,
                         });
-                        // Point Servers selection at the restored channel row
                         let rows = self.server_rows();
                         if let Some(row_idx) = rows.iter().position(|r| {
                             matches!(
@@ -789,55 +956,75 @@ impl App {
             .unwrap_or(&[])
     }
 
-    /// Returns all media attachments present in the active chat (newest-last).
-    pub fn active_channel_media(&self) -> Vec<(String, MediaAttachment)> {
+    /// Returns the slice of messages currently within the visible viewport of the Chat box
+    /// (respecting `chat_scroll` and `visible_chat_rows`), so `Shift + P` displays ONLY
+    /// recently visible images/GIFs rather than entire ancient conversation history.
+    pub fn visible_messages(&self) -> &[Message] {
+        let msgs = self.active_messages();
+        if msgs.is_empty() {
+            return &[];
+        }
+        // Estimate how many messages fit in the visible viewport (~1-2 rows per message).
+        let window_msgs = self.visible_chat_rows.clamp(4, 30);
+        let end = msgs.len().saturating_sub(self.chat_scroll).clamp(1, msgs.len());
+        let start = end.saturating_sub(window_msgs);
+        &msgs[start..end]
+    }
+
+    /// Returns deduplicated `(author, MediaAttachment)` items from messages currently
+    /// inside the visible chat viewport (oldest to newest within view).
+    pub fn visible_channel_media(&self) -> Vec<(String, MediaAttachment)> {
         let mut out = Vec::new();
-        for m in self.active_messages() {
+        let mut seen = HashSet::new();
+        for m in self.visible_messages() {
             for att in &m.media {
-                out.push((m.author_name.clone(), att.clone()));
+                if seen.insert(att.url.clone()) {
+                    out.push((m.author_name.clone(), att.clone()));
+                }
             }
         }
         out
     }
 
-    /// Returns the currently previewed media item (defaults to latest media in channel).
-    pub fn current_preview_media(&self) -> Option<(String, MediaAttachment, Option<Arc<DecodedMedia>>)> {
+    /// Returns all currently visible media items paired with their decoded frames (if loaded),
+    /// along with the active focused index for `[` / `]` cycling.
+    pub fn preview_media_items(
+        &self,
+    ) -> Vec<(String, MediaAttachment, Option<Arc<DecodedMedia>>)> {
         if !self.media_enabled {
-            return None;
+            return Vec::new();
         }
-        let all = self.active_channel_media();
-        if all.is_empty() {
-            return None;
-        }
-        let idx = all
-            .len()
-            .saturating_sub(1)
-            .saturating_sub(self.selected_media_idx.min(all.len() - 1));
-        let (author, att) = all[idx].clone();
-        let decoded = self.media_cache.get(&att.url).cloned();
-        Some((author, att, decoded))
+        self.visible_channel_media()
+            .into_iter()
+            .map(|(author, att)| {
+                let decoded = self.media_cache.get(&att.url).cloned();
+                (author, att, decoded)
+            })
+            .collect()
     }
 
-    /// Advances animated GIF frame index if the currently previewed media is animated.
+    /// Advances animated GIF frame index if any currently visible media item is animated.
     pub fn tick_media_animation(&mut self) -> bool {
         if !self.media_enabled || self.has_modal_open() {
             return false;
         }
-        if let Some((_, _, Some(decoded))) = self.current_preview_media() {
-            if decoded.frames.len() > 1 {
-                self.media_frame_idx = (self.media_frame_idx + 1) % decoded.frames.len();
-                return true;
-            }
+        let has_animated = self
+            .preview_media_items()
+            .iter()
+            .any(|(_, _, d)| d.as_ref().is_some_and(|m| m.frames.len() > 1));
+        if has_animated {
+            self.media_frame_idx = self.media_frame_idx.wrapping_add(1);
+            return true;
         }
         false
     }
 
-    fn queue_media_fetches_for_active_chat(&mut self) -> Vec<AppAction> {
+    pub fn queue_media_fetches_for_visible_chat(&mut self) -> Vec<AppAction> {
         if !self.media_enabled {
             return Vec::new();
         }
         let mut actions = Vec::new();
-        for (_, att) in self.active_channel_media() {
+        for (_, att) in self.visible_channel_media() {
             if !self.media_cache.contains_key(&att.url) && !self.media_loading.contains(&att.url) {
                 self.media_loading.insert(att.url.clone());
                 actions.push(AppAction::FetchMedia {
@@ -848,6 +1035,295 @@ impl App {
             }
         }
         actions
+    }
+
+    /// Cycles the focused media tile among currently visible images/GIFs (`-1` prev, `+1` next).
+    pub fn cycle_visible_media(&mut self, delta: isize) -> Vec<AppAction> {
+        if !self.media_enabled {
+            return Vec::new();
+        }
+        let items = self.visible_channel_media();
+        if items.is_empty() {
+            self.status_message = "No images/GIFs in the currently visible chat view".into();
+            return Vec::new();
+        }
+        let len = items.len() as isize;
+        let current = self.selected_media_idx.min(items.len() - 1) as isize;
+        self.selected_media_idx = (current + delta).rem_euclid(len) as usize;
+        self.media_frame_idx = 0;
+        let (author, att) = &items[self.selected_media_idx];
+        self.status_message = format!(
+            "Media {}/{}: {} (by {author})",
+            self.selected_media_idx + 1,
+            items.len(),
+            att.filename
+        );
+        self.queue_media_fetches_for_visible_chat()
+    }
+
+    /// Builds the deduplicated `@` mention candidate list for the active chat.
+    pub fn mention_candidates_for_active_chat(&self) -> Vec<MentionUser> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+
+        // 1. Active guild members (or DM recipients)
+        match &self.active_chat {
+            Some(ActiveChat::GuildChannel { guild_id, .. }) => {
+                if let Some(g) = self.guilds.iter().find(|g| &g.id == guild_id) {
+                    for m in &g.members {
+                        if seen.insert(m.user_id.clone()) {
+                            out.push(MentionUser {
+                                id: m.user_id.clone(),
+                                username: m.username.clone(),
+                                display_name: m.display_name.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            Some(ActiveChat::Dm { channel_id, .. }) => {
+                if let Some(dm) = self.dms.iter().find(|d| &d.id == channel_id) {
+                    for r in &dm.recipients {
+                        if seen.insert(r.id.clone()) {
+                            out.push(r.clone());
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+
+        // 2. Active VC participants
+        for p in self.active_vc_participants() {
+            if seen.insert(p.user_id.clone()) {
+                let u = self
+                    .known_users
+                    .get(&p.user_id)
+                    .cloned()
+                    .unwrap_or_else(|| MentionUser {
+                        id: p.user_id.clone(),
+                        username: p.display_name.clone(),
+                        display_name: p.display_name.clone(),
+                    });
+                out.push(u);
+            }
+        }
+
+        // 3. Authors & mentioned users from loaded messages in the active channel
+        for m in self.active_messages().iter().rev() {
+            if seen.insert(m.author_id.clone()) {
+                let u = self
+                    .known_users
+                    .get(&m.author_id)
+                    .cloned()
+                    .unwrap_or_else(|| MentionUser {
+                        id: m.author_id.clone(),
+                        username: m.author_name.clone(),
+                        display_name: m.author_name.clone(),
+                    });
+                out.push(u);
+            }
+            for mu in &m.mentions {
+                if seen.insert(mu.id.clone()) {
+                    out.push(mu.clone());
+                }
+            }
+        }
+
+        // 4. Special Discord broadcast mentions in guild channels
+        if matches!(self.active_chat, Some(ActiveChat::GuildChannel { .. })) {
+            out.push(MentionUser {
+                id: "everyone".into(),
+                username: "everyone".into(),
+                display_name: "everyone".into(),
+            });
+            out.push(MentionUser {
+                id: "here".into(),
+                username: "here".into(),
+                display_name: "here".into(),
+            });
+        }
+
+        out
+    }
+
+    /// Detects an active `@prefix` token immediately before `input_cursor`.
+    /// Returns `(at_char_idx, cursor_char_idx, prefix_without_at)`.
+    pub fn active_mention_query(&self) -> Option<(usize, usize, String)> {
+        if !self.chat_composing {
+            return None;
+        }
+        let chars: Vec<char> = self.input_buffer.chars().collect();
+        let cursor = self.input_cursor.min(chars.len());
+        let mut i = cursor;
+        while i > 0 {
+            let ch = chars[i - 1];
+            if ch == '@' {
+                // Must start at index 0 or right after whitespace
+                if i == 1 || chars[i - 2].is_whitespace() {
+                    let prefix: String = chars[i..cursor].iter().collect();
+                    return Some((i - 1, cursor, prefix));
+                }
+                return None;
+            }
+            if ch.is_whitespace() {
+                return None;
+            }
+            i -= 1;
+        }
+        None
+    }
+
+    /// Returns ranked `@` mention suggestions for the current `@prefix` at the cursor.
+    pub fn mention_suggestions(&self) -> Vec<MentionUser> {
+        let Some((_, _, prefix)) = self.active_mention_query() else {
+            return Vec::new();
+        };
+        let q = prefix.to_ascii_lowercase();
+        let candidates = self.mention_candidates_for_active_chat();
+
+        let mut prefix_hits = Vec::new();
+        let mut contains_hits = Vec::new();
+        for c in candidates {
+            let u_low = c.username.to_ascii_lowercase();
+            let d_low = c.display_name.to_ascii_lowercase();
+            if q.is_empty() || u_low.starts_with(&q) || d_low.starts_with(&q) {
+                prefix_hits.push(c);
+            } else if u_low.contains(&q) || d_low.contains(&q) {
+                contains_hits.push(c);
+            }
+        }
+        prefix_hits.extend(contains_hits);
+        prefix_hits
+    }
+
+    /// Completes or cycles the `@` mention at the cursor when pressing `Tab` / `Shift+Tab`.
+    fn autocomplete_mention_tab(&mut self, backwards: bool) {
+        let Some((at_idx, cursor_idx, _)) = self.active_mention_query() else {
+            return;
+        };
+
+        let chosen = if let Some(state) = self.mention_tab.as_mut() {
+            if state.start_char == at_idx && !state.matches.is_empty() {
+                let len = state.matches.len() as isize;
+                let delta = if backwards { -1 } else { 1 };
+                state.idx = (state.idx as isize + delta).rem_euclid(len) as usize;
+                Some(state.matches[state.idx].clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let target = if let Some(c) = chosen {
+            c
+        } else {
+            let matches = self.mention_suggestions();
+            if matches.is_empty() {
+                return;
+            }
+            let first = matches[0].clone();
+            self.mention_tab = Some(MentionTabState {
+                start_char: at_idx,
+                matches,
+                idx: 0,
+            });
+            first
+        };
+
+        // Prefer single-word handle (username if display_name contains spaces) so Tab cycling stays clean.
+        let handle = if !target.username.contains(char::is_whitespace) {
+            target.username.clone()
+        } else {
+            target.display_name.replace(' ', "_")
+        };
+        let replacement = format!("@{handle}");
+
+        let start_byte = char_to_byte_idx(&self.input_buffer, at_idx);
+        let end_byte = char_to_byte_idx(&self.input_buffer, cursor_idx);
+        self.input_buffer
+            .replace_range(start_byte..end_byte, &replacement);
+        self.input_cursor = at_idx + replacement.chars().count();
+
+        if target.id != "everyone" && target.id != "here" {
+            self.pending_mentions.retain(|(tok, _)| !tok.eq_ignore_ascii_case(&handle));
+            self.pending_mentions.push((handle, target.id));
+        }
+    }
+
+    /// Converts `@username` / `@DisplayName` tokens into real Discord `<@USER_ID>` pings
+    /// so other Discord clients actually receive a mention notification!
+    pub fn resolve_outgoing_mentions(&self, text: &str) -> String {
+        let mut pairs: Vec<(String, String)> = Vec::new();
+
+        // Explicit Tab-completed mentions take highest priority.
+        for (handle, uid) in &self.pending_mentions {
+            pairs.push((handle.clone(), uid.clone()));
+        }
+
+        // Add all candidates from active chat + known_users (both username and display_name).
+        for c in self.mention_candidates_for_active_chat() {
+            if c.id == "everyone" || c.id == "here" {
+                continue;
+            }
+            pairs.push((c.username.clone(), c.id.clone()));
+            if !c.display_name.eq_ignore_ascii_case(&c.username) {
+                pairs.push((c.display_name.clone(), c.id.clone()));
+            }
+        }
+        for u in self.known_users.values() {
+            pairs.push((u.username.clone(), u.id.clone()));
+            if !u.display_name.eq_ignore_ascii_case(&u.username) {
+                pairs.push((u.display_name.clone(), u.id.clone()));
+            }
+        }
+
+        // Longest names first so "@Alex Smith" matches before "@Alex".
+        pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        pairs.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+
+        let mut out = String::with_capacity(text.len());
+        let bytes = text.as_bytes();
+        let mut i = 0;
+
+        while i < text.len() {
+            let ch = text[i..].chars().next().unwrap();
+            if ch == '@' {
+                let prev_ok = i == 0 || text[..i].chars().next_back().is_some_and(|p| p.is_whitespace() || matches!(p, '(' | '[' | '"' | '\''));
+                if prev_ok {
+                    let rest = &text[i + 1..];
+                    // Preserve @everyone and @here verbatim
+                    if starts_with_mention_token(rest, "everyone") {
+                        out.push_str("@everyone");
+                        i += 1 + "everyone".len();
+                        continue;
+                    }
+                    if starts_with_mention_token(rest, "here") {
+                        out.push_str("@here");
+                        i += 1 + "here".len();
+                        continue;
+                    }
+                    let mut matched = false;
+                    for (name, uid) in &pairs {
+                        if !name.is_empty() && starts_with_mention_token(rest, name) {
+                            out.push_str(&format!("<@{uid}>"));
+                            i += 1 + name.len();
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if matched {
+                        continue;
+                    }
+                }
+            }
+            let _ = bytes;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+
+        out
     }
 
     pub fn active_server_members(&self) -> Vec<Member> {
@@ -1046,15 +1522,14 @@ impl App {
                 self.current_user = Some(user);
                 self.dms = dms;
                 self.guilds = guilds;
+                self.index_known_users_from_state();
                 self.voice_participants.clear();
                 for vs in voice_states {
                     self.apply_voice_state(vs);
                 }
 
-                // First try resuming the exact previously saved placement!
                 actions.extend(self.restore_saved_placement());
 
-                // Fallback to first text channel / DM only if nothing was restored.
                 if self.active_chat.is_none() {
                     if let Some(g) = self.guilds.first() {
                         if let Some(ch) = g.channels.iter().find(|c| c.kind == ChannelKind::Text) {
@@ -1093,12 +1568,14 @@ impl App {
             } => {
                 let is_active =
                     self.active_chat.as_ref().map(ActiveChat::channel_id) == Some(channel_id.as_str());
-                self.messages_by_channel.insert(channel_id, messages);
+                self.messages_by_channel.insert(channel_id.clone(), messages);
+                self.hydrate_channel_messages(&channel_id);
                 if is_active {
                     self.chat_scroll = 0;
+                    self.selected_chat_msg = None;
                     self.selected_media_idx = 0;
                     self.media_frame_idx = 0;
-                    actions.extend(self.queue_media_fetches_for_active_chat());
+                    actions.extend(self.queue_media_fetches_for_visible_chat());
                 }
             }
             AppEvent::MessageCreated(msg) => {
@@ -1107,8 +1584,9 @@ impl App {
                 if !list.iter().any(|m| m.id == msg.id) {
                     list.push(msg);
                 }
+                self.hydrate_channel_messages(&ch_id);
                 if self.active_chat.as_ref().map(ActiveChat::channel_id) == Some(ch_id.as_str()) {
-                    actions.extend(self.queue_media_fetches_for_active_chat());
+                    actions.extend(self.queue_media_fetches_for_visible_chat());
                 } else if let Some(dm) = self.dms.iter_mut().find(|d| d.id == ch_id) {
                     dm.unread = true;
                 }
@@ -1124,6 +1602,7 @@ impl App {
                         m.edited = true;
                     }
                 }
+                self.hydrate_channel_messages(&channel_id);
             }
             AppEvent::MessageDeleted {
                 channel_id,
@@ -1134,6 +1613,9 @@ impl App {
                 }
             }
             AppEvent::GuildMembersLoaded { guild_id, members } => {
+                for m in &members {
+                    self.record_user(m.user_id.clone(), m.username.clone(), m.display_name.clone());
+                }
                 if let Some(g) = self.guilds.iter_mut().find(|g| g.id == guild_id) {
                     for m in members {
                         if let Some(existing) =
@@ -1274,6 +1756,9 @@ impl App {
                 }
             }
         }
+        if let Some(u) = self.known_users.get(user_id) {
+            return Some(u.display_name.clone());
+        }
         for g in &self.guilds {
             if let Some(m) = g.members.iter().find(|m| m.user_id == user_id) {
                 return Some(m.display_name.clone());
@@ -1283,16 +1768,17 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<AppAction> {
-        // Modifier keys alone (Shift, Ctrl, Alt) must NEVER perform any action on their own!
         if matches!(key.code, KeyCode::Modifier(_)) {
             return Vec::new();
         }
 
-        // Universal Ctrl+C / Ctrl+Q quit
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q'))
         {
-            return vec![AppAction::SaveState(self.snapshot_persisted_state()), AppAction::Quit];
+            return vec![
+                AppAction::SaveState(self.snapshot_persisted_state()),
+                AppAction::Quit,
+            ];
         }
 
         match self.screen {
@@ -1336,7 +1822,6 @@ impl App {
     }
 
     fn handle_main_key(&mut self, key: KeyEvent) -> Vec<AppAction> {
-        // Route keys to active modal sub-menus first (Shift alone never swaps boxes while open)
         if self.search_popup.open {
             return self.handle_search_key(key);
         }
@@ -1350,16 +1835,18 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
-        // Shift + Arrow keys: controlled bento box navigation (replaces Tab)
+        // Shift + Arrow keys: controlled bento box navigation
         if shift && !ctrl {
             match key.code {
                 KeyCode::Right => {
                     self.chat_composing = false;
+                    self.mention_tab = None;
                     self.focus = self.focus.next();
                     return vec![AppAction::SaveState(self.snapshot_persisted_state())];
                 }
                 KeyCode::Left => {
                     self.chat_composing = false;
+                    self.mention_tab = None;
                     self.focus = self.focus.prev();
                     return vec![AppAction::SaveState(self.snapshot_persisted_state())];
                 }
@@ -1375,7 +1862,7 @@ impl App {
             }
         }
 
-        // Ctrl hotkeys work everywhere (including VC controls while typing in Chat)
+        // Ctrl hotkeys work everywhere (including while composing in Chat)
         if ctrl {
             match key.code {
                 KeyCode::Char('m') => return self.toggle_mute(),
@@ -1402,7 +1889,7 @@ impl App {
             }
         }
 
-        // Shift + <key> commands when NOT actively composing a message in Chat
+        // Global Shift + <key> commands when NOT actively composing a message in Chat
         if !(self.focus == FocusPane::Chat && self.chat_composing) {
             if is_shift_char(key, 'S') {
                 self.open_search_popup();
@@ -1437,6 +1924,13 @@ impl App {
                     AppAction::SaveState(self.snapshot_persisted_state()),
                     AppAction::Quit,
                 ];
+            }
+            // Image/GIF cycling works from any non-compose box whenever media is enabled
+            if self.media_enabled && matches!(key.code, KeyCode::Char('[') | KeyCode::Char('{')) {
+                return self.cycle_visible_media(-1);
+            }
+            if self.media_enabled && matches!(key.code, KeyCode::Char(']') | KeyCode::Char('}')) {
+                return self.cycle_visible_media(1);
             }
         }
 
@@ -1513,13 +2007,15 @@ impl App {
                         is_group: dm.is_group,
                     });
                     self.chat_scroll = 0;
+                    self.selected_chat_msg = None;
+                    self.replying_to = None;
                     self.selected_media_idx = 0;
                     self.focus = FocusPane::Chat;
                     self.chat_composing = false;
                     if !self.demo_mode && !self.messages_by_channel.contains_key(&cid) {
                         actions.push(AppAction::LoadMessages { channel_id: cid });
                     }
-                    actions.extend(self.queue_media_fetches_for_active_chat());
+                    actions.extend(self.queue_media_fetches_for_visible_chat());
                     actions.push(AppAction::SaveState(self.snapshot_persisted_state()));
                 }
             }
@@ -1565,10 +2061,12 @@ impl App {
                     .map(|msg| (msg.id.clone(), msg.author_name.clone()));
                 if let Some((msg_id, author_name)) = found {
                     self.highlighted_message_id = Some(msg_id);
+                    self.selected_chat_msg = Some(msg_idx);
                     self.chat_scroll = total.saturating_sub(msg_idx + 1);
                     self.focus = FocusPane::Chat;
                     self.chat_composing = false;
                     self.status_message = format!("Jumped to message by {author_name}");
+                    actions.extend(self.queue_media_fetches_for_visible_chat());
                 }
             }
             SearchTarget::Member { member_idx } => {
@@ -1584,12 +2082,14 @@ impl App {
         self.media_frame_idx = 0;
         self.selected_media_idx = 0;
         if self.media_enabled {
-            self.status_message =
-                "Images & GIFs ENABLED (Shift+P to hide, [/] to cycle)".into();
+            let count = self.visible_channel_media().len();
+            self.status_message = format!(
+                "Images & GIFs ON ({count} in visible chat · [/]: cycle · Shift+P: off)"
+            );
             self.status_is_error = false;
-            self.queue_media_fetches_for_active_chat()
+            self.queue_media_fetches_for_visible_chat()
         } else {
-            self.status_message = "Images & GIFs disabled (Shift+P to enable)".into();
+            self.status_message = "Images & GIFs OFF (Shift+P to enable)".into();
             self.status_is_error = false;
             Vec::new()
         }
@@ -1907,6 +2407,8 @@ impl App {
                         is_group: dm.is_group,
                     });
                     self.chat_scroll = 0;
+                    self.selected_chat_msg = None;
+                    self.replying_to = None;
                     self.selected_media_idx = 0;
                     self.highlighted_message_id = None;
                     self.focus = FocusPane::Chat;
@@ -1915,7 +2417,7 @@ impl App {
                     if !self.demo_mode && !self.messages_by_channel.contains_key(&channel_id) {
                         actions.push(AppAction::LoadMessages { channel_id });
                     }
-                    actions.extend(self.queue_media_fetches_for_active_chat());
+                    actions.extend(self.queue_media_fetches_for_visible_chat());
                     actions.push(AppAction::SaveState(self.snapshot_persisted_state()));
                     return actions;
                 }
@@ -1981,6 +2483,8 @@ impl App {
                     channel_name,
                 });
                 self.chat_scroll = 0;
+                self.selected_chat_msg = None;
+                self.replying_to = None;
                 self.selected_media_idx = 0;
                 self.highlighted_message_id = None;
                 self.focus = FocusPane::Chat;
@@ -1996,7 +2500,7 @@ impl App {
                         acts.push(AppAction::LoadMessages { channel_id });
                     }
                 }
-                acts.extend(self.queue_media_fetches_for_active_chat());
+                acts.extend(self.queue_media_fetches_for_visible_chat());
                 acts.push(AppAction::SaveState(self.snapshot_persisted_state()));
                 acts
             }
@@ -2069,61 +2573,115 @@ impl App {
         }
     }
 
+    fn begin_reply_to_selected(&mut self) {
+        let msgs = self.active_messages();
+        if msgs.is_empty() {
+            return;
+        }
+        let idx = self
+            .selected_chat_msg
+            .unwrap_or_else(|| msgs.len() - 1)
+            .min(msgs.len() - 1);
+        let msg = &msgs[idx];
+        let reply = ReplyReference {
+            message_id: msg.id.clone(),
+            author_name: msg.author_name.clone(),
+            content_preview: format_reply_preview(&msg.content, msg.media.len(), 80),
+        };
+        self.status_message = format!("Replying to @{} (Esc to cancel)", reply.author_name);
+        self.replying_to = Some(reply);
+        self.chat_composing = true;
+    }
+
     fn handle_chat_key(&mut self, key: KeyEvent) -> Vec<AppAction> {
         if !self.chat_composing {
-            // Browse mode inside Chat: Shift+S/P/O/A/V/M/D/L/Q handled globally above.
+            let total = self.active_messages().len();
             match key.code {
                 KeyCode::Up => {
-                    let max = self.active_messages().len();
-                    if self.chat_scroll < max {
-                        self.chat_scroll += 1;
+                    if total > 0 {
+                        let next_idx = match self.selected_chat_msg {
+                            Some(idx) => idx.saturating_sub(1),
+                            None => total - 1,
+                        };
+                        self.selected_chat_msg = Some(next_idx);
+                        self.highlighted_message_id = Some(self.active_messages()[next_idx].id.clone());
+                        let desired_scroll = total.saturating_sub(next_idx + 1);
+                        if desired_scroll > self.chat_scroll {
+                            self.chat_scroll = desired_scroll;
+                        }
+                        self.selected_media_idx = 0;
+                        return self.queue_media_fetches_for_visible_chat();
                     }
                     Vec::new()
                 }
                 KeyCode::Down => {
-                    self.chat_scroll = self.chat_scroll.saturating_sub(1);
+                    if total > 0 {
+                        if let Some(idx) = self.selected_chat_msg {
+                            if idx + 1 < total {
+                                let next_idx = idx + 1;
+                                self.selected_chat_msg = Some(next_idx);
+                                self.highlighted_message_id =
+                                    Some(self.active_messages()[next_idx].id.clone());
+                                let from_bottom = total.saturating_sub(next_idx + 1);
+                                if from_bottom < self.chat_scroll {
+                                    self.chat_scroll = from_bottom;
+                                }
+                            } else {
+                                self.selected_chat_msg = None;
+                                self.highlighted_message_id = None;
+                                self.chat_scroll = 0;
+                            }
+                        } else {
+                            self.chat_scroll = self.chat_scroll.saturating_sub(1);
+                        }
+                        self.selected_media_idx = 0;
+                        return self.queue_media_fetches_for_visible_chat();
+                    }
                     Vec::new()
                 }
                 KeyCode::PageUp => {
-                    let max = self.active_messages().len();
-                    self.chat_scroll = (self.chat_scroll + 8).min(max);
-                    Vec::new()
+                    self.chat_scroll = (self.chat_scroll + 8).min(total);
+                    self.selected_media_idx = 0;
+                    self.queue_media_fetches_for_visible_chat()
                 }
                 KeyCode::PageDown => {
                     self.chat_scroll = self.chat_scroll.saturating_sub(8);
-                    Vec::new()
+                    self.selected_media_idx = 0;
+                    self.queue_media_fetches_for_visible_chat()
                 }
-                KeyCode::Char('[') if self.media_enabled => {
-                    let count = self.active_channel_media().len();
-                    if count > 1 && self.selected_media_idx + 1 < count {
-                        self.selected_media_idx += 1;
-                        self.media_frame_idx = 0;
-                    }
-                    Vec::new()
-                }
-                KeyCode::Char(']') if self.media_enabled => {
-                    if self.selected_media_idx > 0 {
-                        self.selected_media_idx -= 1;
-                        self.media_frame_idx = 0;
-                    }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    self.begin_reply_to_selected();
                     Vec::new()
                 }
                 KeyCode::Enter | KeyCode::Char('i') => {
                     self.chat_composing = true;
                     self.status_message =
-                        "Composing — Enter: send | Esc: exit compose | Shift+←/→: switch box"
-                            .into();
+                        "Composing — @user+Tab: mention | Enter: send | Esc: browse".into();
                     Vec::new()
                 }
                 _ => Vec::new(),
             }
         } else {
-            // Compose mode inside Chat: full typing including uppercase Shift+letter!
+            // Compose mode inside Chat: full typing + Tab @mention autocomplete + reply sending
             match key.code {
+                KeyCode::Tab => {
+                    self.autocomplete_mention_tab(false);
+                    Vec::new()
+                }
+                KeyCode::BackTab => {
+                    self.autocomplete_mention_tab(true);
+                    Vec::new()
+                }
                 KeyCode::Esc => {
-                    self.chat_composing = false;
-                    self.status_message =
-                        "Chat browse — Enter/i: compose | Shift+S: search | Shift+P: media".into();
+                    self.mention_tab = None;
+                    if self.replying_to.is_some() {
+                        self.replying_to = None;
+                        self.status_message = "Reply cancelled".into();
+                    } else {
+                        self.chat_composing = false;
+                        self.status_message =
+                            "Chat browse — ↑↓+r: reply | Enter/i: compose | Shift+P: media".into();
+                    }
                     Vec::new()
                 }
                 KeyCode::Up => {
@@ -2131,17 +2689,19 @@ impl App {
                     if self.chat_scroll < max {
                         self.chat_scroll += 1;
                     }
-                    Vec::new()
+                    self.queue_media_fetches_for_visible_chat()
                 }
                 KeyCode::Down => {
                     self.chat_scroll = self.chat_scroll.saturating_sub(1);
-                    Vec::new()
+                    self.queue_media_fetches_for_visible_chat()
                 }
                 KeyCode::Left => {
+                    self.mention_tab = None;
                     self.input_cursor = self.input_cursor.saturating_sub(1);
                     Vec::new()
                 }
                 KeyCode::Right => {
+                    self.mention_tab = None;
                     let char_len = self.input_buffer.chars().count();
                     if self.input_cursor < char_len {
                         self.input_cursor += 1;
@@ -2149,6 +2709,7 @@ impl App {
                     Vec::new()
                 }
                 KeyCode::Backspace => {
+                    self.mention_tab = None;
                     if self.input_cursor > 0 {
                         let byte_idx =
                             char_to_byte_idx(&self.input_buffer, self.input_cursor - 1);
@@ -2158,8 +2719,9 @@ impl App {
                     Vec::new()
                 }
                 KeyCode::Enter => {
-                    let content = self.input_buffer.trim().to_string();
-                    if content.is_empty() {
+                    self.mention_tab = None;
+                    let raw_content = self.input_buffer.trim().to_string();
+                    if raw_content.is_empty() {
                         self.chat_composing = false;
                         return Vec::new();
                     }
@@ -2168,9 +2730,17 @@ impl App {
                     else {
                         return Vec::new();
                     };
+
+                    // Convert `@username` / `@DisplayName` into real Discord `<@USER_ID>` pings!
+                    let resolved_content = self.resolve_outgoing_mentions(&raw_content);
+                    let reply_ref = self.replying_to.take();
+                    let reply_id = reply_ref.as_ref().map(|r| r.message_id.clone());
+
                     self.input_buffer.clear();
                     self.input_cursor = 0;
+                    self.pending_mentions.clear();
                     self.chat_scroll = 0;
+                    self.selected_chat_msg = None;
 
                     if self.demo_mode {
                         let author_name = self
@@ -2178,15 +2748,18 @@ impl App {
                             .as_ref()
                             .map(|u| u.display_name().to_string())
                             .unwrap_or_else(|| "Operator".into());
+                        let display_content =
+                            format_incoming_mentions(&resolved_content, &[], Some(&self.known_users));
                         let msg = Message {
                             id: format!("local_{}", chrono::Local::now().timestamp_millis()),
                             channel_id: channel_id.clone(),
                             author_id: "u_me".into(),
                             author_name,
-                            content,
+                            content: display_content,
                             timestamp: chrono::Local::now().format("%H:%M").to_string(),
                             edited: false,
-                            reply_to: None,
+                            reply_to: reply_ref,
+                            mentions: Vec::new(),
                             media: Vec::new(),
                         };
                         self.messages_by_channel
@@ -2197,7 +2770,8 @@ impl App {
                     } else {
                         vec![AppAction::SendMessage {
                             channel_id,
-                            content,
+                            content: resolved_content,
+                            reply_to_message_id: reply_id,
                         }]
                     }
                 }
@@ -2205,6 +2779,7 @@ impl App {
                     if !key.modifiers.contains(KeyModifiers::CONTROL)
                         && !key.modifiers.contains(KeyModifiers::ALT) =>
                 {
+                    self.mention_tab = None;
                     let byte_idx = char_to_byte_idx(&self.input_buffer, self.input_cursor);
                     self.input_buffer.insert(byte_idx, c);
                     self.input_cursor += 1;
@@ -2262,6 +2837,8 @@ impl App {
                         });
                         self.focus = FocusPane::Chat;
                         self.chat_composing = false;
+                        self.selected_chat_msg = None;
+                        self.replying_to = None;
                         let mut acts = Vec::new();
                         if !self.demo_mode && !self.messages_by_channel.contains_key(&cid) {
                             acts.push(AppAction::LoadMessages { channel_id: cid });
@@ -2277,8 +2854,20 @@ impl App {
     }
 }
 
-/// Matches `Shift + <letter>` cleanly across both standard terminals and Kitty
-/// keyboard protocol (where Shift+s may arrive as `Char('S')` or `SHIFT + Char('s')`).
+fn starts_with_mention_token(rest: &str, name: &str) -> bool {
+    if rest.len() < name.len() || !rest.is_char_boundary(name.len()) {
+        return false;
+    }
+    let prefix = &rest[..name.len()];
+    if !prefix.eq_ignore_ascii_case(name) {
+        return false;
+    }
+    match rest[name.len()..].chars().next() {
+        None => true,
+        Some(next) => !next.is_alphanumeric() && next != '_' && next != '-',
+    }
+}
+
 fn is_shift_char(key: KeyEvent, upper: char) -> bool {
     if key.modifiers.contains(KeyModifiers::CONTROL) || key.modifiers.contains(KeyModifiers::ALT) {
         return false;
@@ -2321,15 +2910,12 @@ mod tests {
         let mut app = App::new(test_caps(), true, PersistedState::default());
         assert_eq!(app.focus, FocusPane::Chat);
 
-        // Bare Shift modifier key must never perform an action
         app.handle_key(key(KeyCode::Modifier(ModifierKeyCode::LeftShift)));
         assert_eq!(app.focus, FocusPane::Chat);
 
-        // Tab no longer changes bento box
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, FocusPane::Chat);
 
-        // Shift + Right / Shift + Left moves controllably between boxes
         app.handle_key(shift_key(KeyCode::Right));
         assert_eq!(app.focus, FocusPane::Members);
         app.handle_key(shift_key(KeyCode::Right));
@@ -2366,7 +2952,6 @@ mod tests {
     fn shift_a_audio_devices_and_shift_o_audio_levels_submenus() {
         let mut app = App::new(test_caps(), true, PersistedState::default());
 
-        // Shift+A opens rotational audio devices menu
         app.handle_key(shift_key(KeyCode::Char('A')));
         assert!(app.audio_menu.open);
         app.handle_key(key(KeyCode::Down));
@@ -2378,7 +2963,6 @@ mod tests {
             .iter()
             .any(|a| matches!(a, AppAction::ApplyAudioDevices { .. })));
 
-        // Shift+O opens audio volume levels menu
         app.handle_key(shift_key(KeyCode::Char('O')));
         assert!(app.audio_levels_menu.open);
         assert_eq!(app.input_volume_pct, 100);
@@ -2419,14 +3003,81 @@ mod tests {
     }
 
     #[test]
-    fn media_support_defaults_off_and_toggles_via_shift_p() {
+    fn at_mention_tab_autocomplete_and_outgoing_discord_ping_resolution() {
+        let mut app = App::new(test_caps(), true, PersistedState::default());
+        app.demo_mode = false; // Capture SendMessage action instead of local echo
+        app.handle_key(key(KeyCode::Enter)); // Enter compose mode
+        assert!(app.chat_composing);
+
+        for c in "hey @al".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        let suggestions = app.mention_suggestions();
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].username, "alex_rs");
+
+        // Tapping Tab completes the mention handle
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.input_buffer, "hey @alex_rs");
+
+        for c in " check this".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        let actions = app.handle_key(key(KeyCode::Enter));
+        let sent = actions.iter().find_map(|a| match a {
+            AppAction::SendMessage { content, .. } => Some(content.as_str()),
+            _ => None,
+        });
+        // Real Discord ping syntax <@USER_ID>!
+        assert_eq!(sent, Some("hey <@100001> check this"));
+    }
+
+    #[test]
+    fn reply_selection_hydration_and_sending() {
+        let mut app = App::new(test_caps(), true, PersistedState::default());
+        app.demo_mode = false;
+
+        // Up selects the latest message, 'r' begins replying to it
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.selected_chat_msg, Some(2));
+        app.handle_key(key(KeyCode::Char('r')));
+        assert!(app.chat_composing);
+        assert_eq!(app.replying_to.as_ref().unwrap().message_id, "m3");
+
+        for c in "got it!".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        let actions = app.handle_key(key(KeyCode::Enter));
+        let reply_id = actions.iter().find_map(|a| match a {
+            AppAction::SendMessage {
+                reply_to_message_id,
+                ..
+            } => reply_to_message_id.clone(),
+            _ => None,
+        });
+        assert_eq!(reply_id.as_deref(), Some("m3"));
+    }
+
+    #[test]
+    fn media_support_shows_all_visible_images_and_cycles_reliably() {
         let mut app = App::new(test_caps(), true, PersistedState::default());
         assert!(!app.media_enabled);
-        assert!(app.current_preview_media().is_none());
+        assert!(app.preview_media_items().is_empty());
 
         app.handle_key(shift_key(KeyCode::Char('P')));
         assert!(app.media_enabled);
-        assert!(app.current_preview_media().is_some());
+        // Demo channel has 2 visible GIFs -> BOTH are returned for simultaneous display!
+        let items = app.preview_media_items();
+        assert_eq!(items.len(), 2);
+        assert_eq!(app.selected_media_idx, 0);
+
+        // Cycling with ] and [ wraps cleanly
+        app.handle_key(key(KeyCode::Char(']')));
+        assert_eq!(app.selected_media_idx, 1);
+        app.handle_key(key(KeyCode::Char(']')));
+        assert_eq!(app.selected_media_idx, 0);
+        app.handle_key(key(KeyCode::Char('[')));
+        assert_eq!(app.selected_media_idx, 1);
 
         app.handle_key(shift_key(KeyCode::Char('P')));
         assert!(!app.media_enabled);

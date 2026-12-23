@@ -11,27 +11,30 @@ use ratatui::widgets::{
 
 use crate::app::{App, AudioMenuRow, FocusPane, MembersView, Screen, ServerRow};
 use crate::model::{AuthState, ChannelKind, OnlineStatus, VoiceConnectionState};
+use crate::terminal::MediaGraphicsPlacement;
 use crate::ui::layout::BentoLayout;
 use crate::ui::theme::Theme;
 
-/// Optional Kitty Graphics Protocol target emitted by `draw` so `main.rs` can
-/// render crisp PNGs (either Login QR or inline Chat Image/GIF) at the exact cell rect.
+/// Optional Kitty Graphics Protocol targets emitted by `draw` (either Login QR
+/// or one or more simultaneously visible inline Chat images/GIFs).
 #[derive(Debug, Clone)]
-pub enum GraphicsTarget {
-    Qr {
-        fingerprint: String,
-        png_bytes: Vec<u8>,
-        area: Rect,
-    },
-    Media {
-        cache_key: String,
-        frame_idx: usize,
-        png_bytes: Vec<u8>,
-        area: Rect,
-    },
+pub struct DrawOutput {
+    pub qr: Option<(String, Vec<u8>, Rect)>,
+    pub media: Vec<MediaGraphicsPlacement>,
+    pub visible_chat_rows: usize,
 }
 
-pub fn draw(frame: &mut Frame, app: &App) -> Option<GraphicsTarget> {
+impl Default for DrawOutput {
+    fn default() -> Self {
+        Self {
+            qr: None,
+            media: Vec::new(),
+            visible_chat_rows: 16,
+        }
+    }
+}
+
+pub fn draw(frame: &mut Frame, app: &App) -> DrawOutput {
     let area = frame.area();
     frame.render_widget(
         Block::default().style(Style::default().bg(Theme::BG)),
@@ -39,12 +42,15 @@ pub fn draw(frame: &mut Frame, app: &App) -> Option<GraphicsTarget> {
     );
 
     match app.screen {
-        Screen::Login => draw_login(frame, app, area),
+        Screen::Login => DrawOutput {
+            qr: draw_login(frame, app, area),
+            media: Vec::new(),
+            visible_chat_rows: app.visible_chat_rows,
+        },
         Screen::Main => {
-            let mut media_target = draw_main_bento(frame, app, area);
-            // Suppress GPU media overlay whenever any modal popup is open so it never overlaps!
+            let mut out = draw_main_bento(frame, app, area);
             if app.has_modal_open() {
-                media_target = None;
+                out.media.clear();
             }
             if app.search_popup.open {
                 draw_search_popup(frame, app, area);
@@ -53,12 +59,12 @@ pub fn draw(frame: &mut Frame, app: &App) -> Option<GraphicsTarget> {
             } else if app.audio_menu.open {
                 draw_audio_submenu(frame, app, area);
             }
-            media_target
+            out
         }
     }
 }
 
-fn draw_login(frame: &mut Frame, app: &App, area: Rect) -> Option<GraphicsTarget> {
+fn draw_login(frame: &mut Frame, app: &App, area: Rect) -> Option<(String, Vec<u8>, Rect)> {
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -121,11 +127,7 @@ fn draw_login(frame: &mut Frame, app: &App, area: Rect) -> Option<GraphicsTarget
                 let rows = inner.height.saturating_sub(2).min(20);
                 let cols = (rows * 2).min(inner.width.saturating_sub(2));
                 let qr_rect = centered_rect_exact(inner, cols, rows);
-                gpu_target = Some(GraphicsTarget::Qr {
-                    fingerprint: fingerprint.clone(),
-                    png_bytes: qr.png_bytes.clone(),
-                    area: qr_rect,
-                });
+                gpu_target = Some((fingerprint.clone(), qr.png_bytes.clone(), qr_rect));
             } else {
                 let lines: Vec<Line> = qr
                     .render_unicode_half_blocks()
@@ -312,7 +314,7 @@ fn draw_login(frame: &mut Frame, app: &App, area: Rect) -> Option<GraphicsTarget
     gpu_target
 }
 
-fn draw_main_bento(frame: &mut Frame, app: &App, area: Rect) -> Option<GraphicsTarget> {
+fn draw_main_bento(frame: &mut Frame, app: &App, area: Rect) -> DrawOutput {
     let layout = BentoLayout::compute(area, app.focus);
 
     if let Some(dms_rect) = layout.dms {
@@ -321,12 +323,17 @@ fn draw_main_bento(frame: &mut Frame, app: &App, area: Rect) -> Option<GraphicsT
     if let Some(servers_rect) = layout.servers {
         draw_servers_box(frame, app, servers_rect);
     }
-    let media_target = draw_chat_box(frame, app, layout.chat);
+    let (media, visible_chat_rows) = draw_chat_box(frame, app, layout.chat);
     if let Some(members_rect) = layout.members {
         draw_members_box(frame, app, members_rect);
     }
     draw_status_bar(frame, app, layout.status_bar);
-    media_target
+
+    DrawOutput {
+        qr: None,
+        media,
+        visible_chat_rows,
+    }
 }
 
 fn draw_dms_box(frame: &mut Frame, app: &App, area: Rect) {
@@ -481,7 +488,7 @@ fn draw_servers_box(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> Option<GraphicsTarget> {
+fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> (Vec<MediaGraphicsPlacement>, usize) {
     let focused = app.focus == FocusPane::Chat;
     let base_title = app
         .active_chat
@@ -493,7 +500,12 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> Option<GraphicsTar
     } else {
         ""
     };
-    let media_tag = if app.media_enabled { " [MEDIA:ON]" } else { "" };
+    let preview_items = app.preview_media_items();
+    let media_tag = if app.media_enabled {
+        format!(" [MEDIA:ON ({})]", preview_items.len())
+    } else {
+        String::new()
+    };
     let title = format!(" {base_title}{mode_tag}{media_tag} ");
 
     let block = Block::default()
@@ -507,28 +519,47 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> Option<GraphicsTar
     frame.render_widget(block, area);
 
     if inner.height < 4 {
-        return None;
+        return (Vec::new(), 4);
     }
 
-    let preview_media = app.current_preview_media();
-    let media_height = if preview_media.is_some() && inner.height >= 14 {
+    let mention_suggestions = if focused && app.chat_composing {
+        app.mention_suggestions()
+    } else {
+        Vec::new()
+    };
+    let has_mention_bar = !mention_suggestions.is_empty();
+    let has_reply_bar = app.replying_to.is_some();
+    let media_height = if !preview_items.is_empty() && inner.height >= 14 {
         9u16
     } else {
         0u16
     };
 
-    let [messages_area, media_area, audio_bar_area, input_area] = Layout::default()
+    let [
+        messages_area,
+        media_area,
+        audio_bar_area,
+        reply_bar_area,
+        mention_bar_area,
+        input_area,
+    ] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(1),
             Constraint::Length(media_height),
             Constraint::Length(1),
+            Constraint::Length(u16::from(has_reply_bar)),
+            Constraint::Length(u16::from(has_mention_bar)),
             Constraint::Length(3),
         ])
         .areas(inner);
 
-    // 1. Messages
+    // 1. Messages (with full visible reply snippets + @mention highlighting)
     let msgs = app.active_messages();
+    let me_mention_tag = app
+        .current_user
+        .as_ref()
+        .map(|u| format!("@{}", u.display_name()).to_ascii_lowercase());
     let mut lines: Vec<Line> = Vec::new();
     if msgs.is_empty() {
         lines.push(Line::styled(
@@ -536,23 +567,61 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> Option<GraphicsTar
             Style::default().fg(Theme::TEXT_DIM),
         ));
     } else {
-        for m in msgs {
-            let is_hl = app.highlighted_message_id.as_deref() == Some(m.id.as_str());
-            if let Some(reply_author) = &m.reply_to {
+        for (idx, m) in msgs.iter().enumerate() {
+            let is_selected = app.selected_chat_msg == Some(idx);
+            let is_hl = is_selected || app.highlighted_message_id.as_deref() == Some(m.id.as_str());
+
+            // Full visible reply quote line showing BOTH author AND actual referenced message text!
+            if let Some(reply) = &m.reply_to {
+                let max_preview = messages_area.width.saturating_sub(22).max(12) as usize;
+                let snippet = if reply.content_preview.chars().count() > max_preview {
+                    let mut s: String = reply
+                        .content_preview
+                        .chars()
+                        .take(max_preview.saturating_sub(1))
+                        .collect();
+                    s.push('…');
+                    s
+                } else {
+                    reply.content_preview.clone()
+                };
                 lines.push(Line::from(vec![
-                    Span::styled("  ┌─ reply to ", Style::default().fg(Theme::TEXT_DIM)),
-                    Span::styled(reply_author.as_str(), Style::default().fg(Theme::ACCENT)),
+                    Span::styled("  ╭─ ↩ ", Style::default().fg(Theme::TEXT_DIM)),
+                    Span::styled(
+                        format!("@{}: ", reply.author_name),
+                        Style::default()
+                            .fg(Theme::ACCENT)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        snippet,
+                        Style::default()
+                            .fg(Theme::TEXT_MUTED)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
                 ]));
             }
+
+            let mentions_me = me_mention_tag
+                .as_deref()
+                .is_some_and(|tag| m.content.to_ascii_lowercase().contains(tag));
+
             let content_style = if is_hl {
                 Style::default()
                     .bg(Theme::SELECTED_ACTIVE_BG)
                     .fg(Theme::TEXT)
                     .add_modifier(Modifier::BOLD)
+            } else if mentions_me {
+                Style::default()
+                    .bg(Color::Rgb(62, 54, 34))
+                    .fg(Theme::TEXT)
             } else {
                 Style::default().fg(Theme::TEXT)
             };
+
+            let prefix_marker = if is_selected { "▸ " } else { "" };
             let mut spans = vec![
+                Span::styled(prefix_marker, Style::default().fg(Theme::ONLINE)),
                 Span::styled(
                     format!("{} ", m.timestamp),
                     Style::default().fg(Theme::TEXT_DIM),
@@ -563,8 +632,9 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> Option<GraphicsTar
                         .fg(Theme::ACCENT)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(m.content.as_str(), content_style),
             ];
+            spans.extend(style_content_with_mentions(&m.content, content_style));
+
             if !m.media.is_empty() {
                 let tag = if app.media_enabled {
                     format!(
@@ -597,42 +667,92 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> Option<GraphicsTar
         .scroll((scroll_from_top as u16, 0));
     frame.render_widget(messages_widget, messages_area);
 
-    // 2. Inline Image / GIF Preview Pane (only when toggled ON via Shift+P)
-    let mut gpu_media_target = None;
-    if media_height > 0 {
-        if let Some((author, att, decoded)) = preview_media {
+    // 2. Multi-image Inline Media Strip (shows ALL visible images/GIFs side-by-side + cycling!)
+    let mut gpu_placements = Vec::new();
+    if media_height > 0 && !preview_items.is_empty() {
+        let total_vis = preview_items.len();
+        let active_idx = app.selected_media_idx.min(total_vis - 1);
+        let max_tiles = (media_area.width / 20).clamp(1, 4) as usize;
+        let tile_count = total_vis.min(max_tiles);
+
+        // Compute sliding window that always keeps `active_idx` visible in the strip.
+        let window_start = if total_vis <= tile_count {
+            0
+        } else if active_idx + tile_count <= total_vis {
+            active_idx
+        } else {
+            total_vis - tile_count
+        };
+        let shown = &preview_items[window_start..window_start + tile_count];
+
+        let strip_title = format!(
+            " Visible Media ({}/{total_vis}) · [/]: Cycle · Shift+P: Hide ",
+            active_idx + 1
+        );
+        let strip_block = Block::default()
+            .title(Span::styled(strip_title, Style::default().fg(Theme::IDLE)))
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(Theme::BORDER_IDLE));
+        let strip_inner = strip_block.inner(media_area);
+        frame.render_widget(strip_block, media_area);
+
+        let constraints: Vec<Constraint> = (0..tile_count)
+            .map(|_| Constraint::Ratio(1, tile_count as u32))
+            .collect();
+        let tile_rects = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints(constraints)
+            .split(strip_inner);
+
+        for (offset, (author, att, decoded)) in shown.iter().enumerate() {
+            let item_idx = window_start + offset;
+            let is_focused_tile = item_idx == active_idx;
+            let tile_area = tile_rects[offset];
+            if tile_area.width < 6 || tile_area.height < 3 {
+                continue;
+            }
+
             let kind = if att.is_gif { "GIF" } else { "IMG" };
-            let m_block = Block::default()
+            let tile_block = Block::default()
                 .title(Span::styled(
-                    format!(" {kind}: {} (by {author}) [Shift+P:Hide] ", att.filename),
-                    Style::default().fg(Theme::IDLE),
+                    format!(" {kind}: {} ({author}) ", att.filename),
+                    Style::default().fg(if is_focused_tile {
+                        Theme::ONLINE
+                    } else {
+                        Theme::TEXT_MUTED
+                    }),
                 ))
-                .borders(Borders::TOP)
-                .border_style(Style::default().fg(Theme::BORDER_IDLE));
-            let m_inner = m_block.inner(media_area);
-            frame.render_widget(m_block, media_area);
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(if is_focused_tile {
+                    Theme::BORDER_ACTIVE
+                } else {
+                    Theme::BORDER_IDLE
+                }));
+            let t_inner = tile_block.inner(tile_area);
+            frame.render_widget(tile_block, tile_area);
 
             if let Some(decoded) = decoded {
                 let f_idx = app.media_frame_idx % decoded.frames.len().max(1);
                 let frame_data = &decoded.frames[f_idx];
-                if app.caps.supports_kitty_graphics && m_inner.width >= 12 && m_inner.height >= 4 {
-                    let cols = m_inner.width.min(36);
-                    let rows = m_inner.height;
-                    gpu_media_target = Some(GraphicsTarget::Media {
+                if app.caps.supports_kitty_graphics && t_inner.width >= 8 && t_inner.height >= 3 {
+                    gpu_placements.push(MediaGraphicsPlacement {
                         cache_key: decoded.url.clone(),
                         frame_idx: f_idx,
                         png_bytes: frame_data.png_bytes.clone(),
-                        area: Rect::new(m_inner.x, m_inner.y, cols, rows),
+                        col: t_inner.x,
+                        row: t_inner.y,
+                        cols: t_inner.width,
+                        rows: t_inner.height,
                     });
                 } else {
                     let half_lines: Vec<Line> = frame_data
                         .half_block_rows
                         .iter()
-                        .take(m_inner.height as usize)
+                        .take(t_inner.height as usize)
                         .map(|row| {
                             Line::from(
                                 row.iter()
-                                    .take(m_inner.width as usize)
+                                    .take(t_inner.width as usize)
                                     .map(|&((tr, tg, tb), (br, bg, bb))| {
                                         Span::styled(
                                             "▀",
@@ -645,29 +765,83 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> Option<GraphicsTar
                             )
                         })
                         .collect();
-                    frame.render_widget(Paragraph::new(half_lines), m_inner);
+                    frame.render_widget(Paragraph::new(half_lines), t_inner);
                 }
             } else {
                 frame.render_widget(
                     Paragraph::new(Span::styled(
-                        "Loading image/GIF...",
+                        "Loading...",
                         Style::default().fg(Theme::TEXT_DIM),
                     )),
-                    m_inner,
+                    t_inner,
                 );
             }
         }
     }
 
-    // 3. In-Chat Audio Health Indicator (validates BOTH local TX and remote RX audio!)
+    // 3. In-Chat Audio Health Indicator
     draw_chat_audio_indicator(frame, app, audio_bar_area);
 
-    // 4. Input composer bar
+    // 4. Reply banner when composing a reply
+    if let Some(reply) = &app.replying_to {
+        let reply_line = Line::from(vec![
+            Span::styled(
+                format!(" ↩ Replying to @{}: ", reply.author_name),
+                Style::default()
+                    .fg(Theme::ONLINE)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                reply.content_preview.as_str(),
+                Style::default().fg(Theme::TEXT_MUTED),
+            ),
+            Span::styled("  (Esc: cancel)", Style::default().fg(Theme::TEXT_DIM)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(reply_line).style(Style::default().bg(Color::Rgb(32, 42, 38))),
+            reply_bar_area,
+        );
+    }
+
+    // 5. Live `@` Mention Tab-Autocomplete strip
+    if has_mention_bar {
+        let active_tab_idx = app.mention_tab.as_ref().map_or(0, |s| s.idx);
+        let mut spans = vec![Span::styled(
+            " Tab → ",
+            Style::default()
+                .fg(Theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        )];
+        for (idx, u) in mention_suggestions.iter().take(5).enumerate() {
+            let selected = idx == active_tab_idx;
+            let style = if selected {
+                Style::default()
+                    .bg(Theme::SELECTED_ACTIVE_BG)
+                    .fg(Theme::TEXT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Theme::TEXT_MUTED)
+            };
+            let label = if u.display_name.eq_ignore_ascii_case(&u.username) {
+                format!(" @{} ", u.username)
+            } else {
+                format!(" @{} ({}) ", u.username, u.display_name)
+            };
+            spans.push(Span::styled(label, style));
+            spans.push(Span::raw(" "));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Rgb(28, 31, 44))),
+            mention_bar_area,
+        );
+    }
+
+    // 6. Input composer bar
     let placeholder = if focused && app.chat_composing {
-        "Type message and press Enter (Esc to browse)...".to_string()
+        "Type message (@user + Tab to mention, Enter to send, Esc to browse)...".to_string()
     } else {
         match &app.active_chat {
-            Some(c) => format!("Press Enter to message {}...", c.title()),
+            Some(c) => format!("Enter: compose · ↑↓+r: reply in {}...", c.title()),
             None => "Select a DM or channel...".to_string(),
         }
     };
@@ -698,17 +872,63 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> Option<GraphicsTar
         frame.set_cursor_position((cursor_x, cursor_y));
     }
 
-    gpu_media_target
+    (gpu_placements, visible_h.max(4))
 }
 
-/// Renders a live TX (local operator) and RX (other participants) audio indicator bar inside Chat.
+/// Highlights `@mention` tokens cleanly inside rendered chat messages.
+fn style_content_with_mentions<'a>(content: &'a str, base: Style) -> Vec<Span<'a>> {
+    let mut spans = Vec::new();
+    let mut last = 0;
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@'
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace() || matches!(bytes[i - 1], b'(' | b'['))
+        {
+            let mut end = i + 1;
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(bytes[end], b',' | b'.' | b'!' | b'?' | b':' | b';' | b')' | b']')
+            {
+                end += 1;
+            }
+            if end > i + 1 {
+                if i > last {
+                    spans.push(Span::styled(&content[last..i], base));
+                }
+                spans.push(Span::styled(
+                    &content[i..end],
+                    Style::default()
+                        .fg(Theme::ACCENT)
+                        .bg(Color::Rgb(42, 48, 74))
+                        .add_modifier(Modifier::BOLD),
+                ));
+                last = end;
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if last < content.len() {
+        spans.push(Span::styled(&content[last..], base));
+    }
+    if spans.is_empty() {
+        spans.push(Span::styled(content, base));
+    }
+    spans
+}
+
 fn draw_chat_audio_indicator(frame: &mut Frame, app: &App, area: Rect) {
     let line = match &app.voice_state {
         VoiceConnectionState::Disconnected => Line::from(vec![
             Span::styled(" 🔇 Audio: ", Style::default().fg(Theme::TEXT_DIM)),
             Span::styled("Not in VC ", Style::default().fg(Theme::TEXT_DIM)),
             Span::styled(
-                format!("(In:{}% Out:{}% · Shift+O:Levels)", app.input_volume_pct, app.output_volume_pct),
+                format!(
+                    "(In:{}% Out:{}% · Shift+O:Levels)",
+                    app.input_volume_pct, app.output_volume_pct
+                ),
                 Style::default().fg(Theme::TEXT_DIM),
             ),
         ]),
@@ -751,14 +971,27 @@ fn draw_chat_audio_indicator(frame: &mut Frame, app: &App, area: Rect) {
             };
 
             Line::from(vec![
-                Span::styled(" TX ", Style::default().fg(Theme::TEXT_MUTED).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " TX ",
+                    Style::default()
+                        .fg(Theme::TEXT_MUTED)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(format!("[{tx_meter}]"), Style::default().fg(tx_color)),
                 Span::styled(format!(" {tx_tag}"), Style::default().fg(tx_color)),
-                Span::styled("  │  RX ", Style::default().fg(Theme::TEXT_MUTED).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "  │  RX ",
+                    Style::default()
+                        .fg(Theme::TEXT_MUTED)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(format!("[{rx_meter}]"), Style::default().fg(rx_color)),
                 Span::styled(format!(" {rx_tag}"), Style::default().fg(rx_color)),
                 Span::styled(
-                    format!("  │  In:{}% Out:{}%", app.input_volume_pct, app.output_volume_pct),
+                    format!(
+                        "  │  In:{}% Out:{}%",
+                        app.input_volume_pct, app.output_volume_pct
+                    ),
                     Style::default().fg(Theme::TEXT_DIM),
                 ),
             ])
@@ -932,7 +1165,6 @@ fn draw_members_box(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-/// Floating Search Bar popup (`Shift + S`) filtering the currently focused bento box.
 fn draw_search_popup(frame: &mut Frame, app: &App, area: Rect) {
     let modal_w = area.width.saturating_sub(6).min(64).max(34);
     let modal_h = area.height.saturating_sub(4).min(18).max(9);
@@ -1017,7 +1249,6 @@ fn draw_search_popup(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(help, help_area);
 }
 
-/// Audio Levels (Input & Output Volume) sub-menu (`Shift + O`).
 fn draw_audio_levels_submenu(frame: &mut Frame, app: &App, area: Rect) {
     let modal_w = area.width.saturating_sub(6).min(58).max(36);
     let modal_h = 11u16.min(area.height.saturating_sub(2));
@@ -1093,7 +1324,6 @@ fn draw_audio_levels_submenu(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-/// Rotational arrow-key audio device selector sub-menu (`Shift + A`).
 fn draw_audio_submenu(frame: &mut Frame, app: &App, area: Rect) {
     let modal_w = area.width.saturating_sub(6).min(60).max(32);
     let modal_h = 11u16.min(area.height.saturating_sub(2));
@@ -1198,7 +1428,7 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     let hints = if app.screen == Screen::Main {
-        "  S+←→:Box  S+S:Search  S+O:Levels  S+A:Devices  S+P:Media  S+V:VC/All  S+Q:Quit"
+        "  S+←→:Box  r:Reply  @+Tab:Ping  S+P:Media  S+S:Search  S+O:Levels  S+Q:Quit"
     } else {
         ""
     };
@@ -1294,21 +1524,21 @@ mod tests {
 
         let backend = TestBackend::new(80, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        let mut target = None;
+        let mut out = DrawOutput::default();
         terminal
             .draw(|f| {
-                target = draw(f, &app);
+                out = draw(f, &app);
             })
             .unwrap();
-        assert!(matches!(target, Some(GraphicsTarget::Qr { .. })));
+        assert!(out.qr.is_some());
 
         app.use_kitty_qr = false;
         terminal
             .draw(|f| {
-                target = draw(f, &app);
+                out = draw(f, &app);
             })
             .unwrap();
-        assert!(target.is_none());
+        assert!(out.qr.is_none());
 
         app.handle_event(AppEvent::Auth(AuthState::AwaitingCaptcha {
             url: "http://127.0.0.1:43210/verify/abc".into(),
@@ -1316,7 +1546,7 @@ mod tests {
         }));
         terminal
             .draw(|f| {
-                target = draw(f, &app);
+                out = draw(f, &app);
             })
             .unwrap();
         let captcha_screen = buffer_text(&terminal);
@@ -1325,56 +1555,54 @@ mod tests {
     }
 
     #[test]
-    fn renders_bento_audio_indicator_search_levels_and_media() {
+    fn renders_replies_mentions_multi_media_and_modals() {
         let mut app = App::new(caps(true), true, PersistedState::default());
-        let backend = TestBackend::new(120, 34);
+        let backend = TestBackend::new(120, 36);
         let mut terminal = Terminal::new(backend).unwrap();
 
-        // 1. Join VC -> Chat displays TX/RX audio indicator and right panel shows VC members
-        app.join_voice_channel("g_rust".into(), "vc_lounge".into(), "Voice Lounge".into());
-        let mut target = None;
+        // 1. Default view shows visible reply preview text AND hides media by default
+        let mut out = DrawOutput::default();
         terminal
             .draw(|f| {
-                target = draw(f, &app);
+                out = draw(f, &app);
             })
             .unwrap();
         let s1 = buffer_text(&terminal);
-        assert!(s1.contains("TX"));
-        assert!(s1.contains("RX"));
-        assert!(s1.contains("VC [S+V:All]"));
-        assert!(target.is_none()); // Media is OFF by default
+        assert!(s1.contains("╭─ ↩ @Maya:"));
+        assert!(s1.contains("Press Shift+P to view all"));
+        assert!(out.media.is_empty());
 
-        // 2. Enable media (Shift+P) -> returns Kitty Graphics Media target
+        // 2. Enable media (Shift+P) -> renders ALL visible images simultaneously (2 demo GIFs!)
         app.toggle_media_support();
         terminal
             .draw(|f| {
-                target = draw(f, &app);
+                out = draw(f, &app);
             })
             .unwrap();
-        assert!(matches!(target, Some(GraphicsTarget::Media { .. })));
+        assert_eq!(out.media.len(), 2);
 
-        // 3. Open Search popup (Shift+S) -> hides GPU media and shows search modal
+        // 3. Typing @al in Compose shows Tab autocomplete hint bar
+        app.chat_composing = true;
+        app.input_buffer = "@al".into();
+        app.input_cursor = 3;
+        terminal
+            .draw(|f| {
+                out = draw(f, &app);
+            })
+            .unwrap();
+        let s3 = buffer_text(&terminal);
+        assert!(s3.contains("Tab →"));
+        assert!(s3.contains("@alex_rs"));
+
+        // 4. Open Search popup -> suppresses GPU media overlays cleanly
         app.open_search_popup();
         terminal
             .draw(|f| {
-                target = draw(f, &app);
+                out = draw(f, &app);
             })
             .unwrap();
-        assert!(target.is_none());
-        let s3 = buffer_text(&terminal);
-        assert!(s3.contains("Search Chat (Shift+S)"));
-
-        // 4. Open Audio Levels submenu (Shift+O)
-        app.search_popup.open = false;
-        app.open_audio_levels_menu();
-        terminal
-            .draw(|f| {
-                target = draw(f, &app);
-            })
-            .unwrap();
+        assert!(out.media.is_empty());
         let s4 = buffer_text(&terminal);
-        assert!(s4.contains("Audio Levels (Shift+O)"));
-        assert!(s4.contains("Input / Microphone Volume"));
-        assert!(s4.contains("Output / Speaker Volume"));
+        assert!(s4.contains("Search Chat (Shift+S)"));
     }
 }

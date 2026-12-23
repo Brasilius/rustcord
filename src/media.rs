@@ -26,7 +26,11 @@ pub struct DecodedMedia {
 /// Downloads and decodes an image (PNG/JPEG/WebP) or animated GIF into Kitty-ready
 /// PNG frames + TrueColor Unicode half-block fallbacks.
 pub async fn fetch_and_decode_media(url: String, label: String, is_gif: bool) -> Result<DecodedMedia> {
-    let resp = reqwest::Client::new()
+    let client = reqwest::Client::builder()
+        .user_agent(crate::discord::DISCORD_USER_AGENT)
+        .build()
+        .context("failed to build media HTTP client")?;
+    let resp = client
         .get(&url)
         .send()
         .await

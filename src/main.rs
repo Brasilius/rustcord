@@ -28,7 +28,6 @@ use crate::media::fetch_and_decode_media;
 use crate::model::{AppEvent, AuthState};
 use crate::state::{load_state, save_state};
 use crate::terminal::{TuiTerminal, install_panic_hook};
-use crate::ui::GraphicsTarget;
 use crate::voice::VoiceCoordinator;
 
 struct CliOptions {
@@ -73,9 +72,9 @@ fn print_help() {
          KEYBINDINGS:\n\
            Shift + ← / →     Switch bento boxes (DMs, Servers, Chat, Members)\n\
            Shift + ↑ / ↓     Move between DMs and Servers on the left rail\n\
-           ↑ / ↓ + Enter     Navigate/select items (in Chat: Enter/i composes, Esc browses)\n\
+           ↑ / ↓ + Enter     Navigate/select items (in Chat: Enter/i composes, r replies, @+Tab mentions)\n\
            Shift + S         Open Search Bar popup for the focused bento box\n\
-           Shift + P         Toggle inline Image & GIF support (OFF by default)\n\
+           Shift + P         Toggle inline Image & GIF support for visible chat ([/] to cycle)\n\
            Shift + O         Open Audio Levels (Input & Output volume) sub-menu\n\
            Shift + A         Open rotational Mic & Speaker device sub-menu\n\
            Shift + V         Toggle right panel between VC Members and Server Members\n\
@@ -182,45 +181,27 @@ async fn main() -> Result<()> {
 
     while !should_quit {
         tui.begin_sync()?;
-        let mut gfx_target = None;
+        let mut draw_out = ui::DrawOutput::default();
         tui.terminal.draw(|frame| {
-            gfx_target = ui::draw(frame, &app);
+            draw_out = ui::draw(frame, &app);
         })?;
-        match gfx_target {
-            Some(GraphicsTarget::Qr {
-                fingerprint,
-                png_bytes,
-                area,
-            }) => {
-                let _ = tui.clear_media_graphics();
-                let _ = tui.draw_qr_graphics(
-                    &fingerprint,
-                    &png_bytes,
-                    area.x,
-                    area.y,
-                    area.width,
-                    area.height,
-                );
-            }
-            Some(GraphicsTarget::Media {
-                cache_key,
-                frame_idx,
-                png_bytes,
-                area,
-            }) => {
-                let _ = tui.clear_qr_graphics();
-                let _ = tui.draw_media_graphics(
-                    &cache_key,
-                    frame_idx,
-                    &png_bytes,
-                    area.x,
-                    area.y,
-                    area.width,
-                    area.height,
-                );
-            }
-            None => {
-                let _ = tui.clear_qr_graphics();
+        app.visible_chat_rows = draw_out.visible_chat_rows;
+
+        if let Some((fingerprint, png_bytes, area)) = draw_out.qr {
+            let _ = tui.clear_media_graphics();
+            let _ = tui.draw_qr_graphics(
+                &fingerprint,
+                &png_bytes,
+                area.x,
+                area.y,
+                area.width,
+                area.height,
+            );
+        } else {
+            let _ = tui.clear_qr_graphics();
+            if !draw_out.media.is_empty() {
+                let _ = tui.sync_media_graphics(&draw_out.media);
+            } else {
                 let _ = tui.clear_media_graphics();
             }
         }
@@ -428,11 +409,15 @@ fn execute_actions(
             AppAction::SendMessage {
                 channel_id,
                 content,
+                reply_to_message_id,
             } => {
                 if let Some(client) = rest_client.clone() {
                     let tx = event_tx.clone();
                     tokio::spawn(async move {
-                        if let Err(err) = client.send_message(&channel_id, &content).await {
+                        if let Err(err) = client
+                            .send_message(&channel_id, &content, reply_to_message_id.as_deref())
+                            .await
+                        {
                             let _ = tx.send(AppEvent::ErrorNotice(format!("Send failed: {err}")));
                         }
                     });

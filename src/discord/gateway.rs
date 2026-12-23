@@ -13,11 +13,11 @@ use tracing::{debug, info, warn};
 
 use crate::discord::{
     DISCORD_GATEWAY_URL, DISCORD_USER_AGENT, extract_media_attachments, format_discord_timestamp,
-    sanitize_text_message,
+    format_incoming_mentions, format_reply_preview, sanitize_text_message,
 };
 use crate::model::{
-    AppEvent, Channel, ChannelKind, DmChannel, Guild, Member, Message, OnlineStatus, User,
-    VoiceServerInfo, VoiceStatePayload,
+    AppEvent, Channel, ChannelKind, DmChannel, Guild, Member, MentionUser, Message, OnlineStatus,
+    ReplyReference, User, VoiceServerInfo, VoiceStatePayload,
 };
 
 #[derive(Debug, Clone)]
@@ -325,18 +325,12 @@ fn parse_ready(d: &Value) -> Option<AppEvent> {
         status: OnlineStatus::Online,
     };
 
-    // Build lookup map of users from READY.users (used by user-client DMs)
-    let mut user_lookup: HashMap<String, String> = HashMap::new();
+    // Build lookup map of users from READY.users (used by user-client DMs & mentions)
+    let mut user_lookup: HashMap<String, MentionUser> = HashMap::new();
     if let Some(users) = d.get("users").and_then(Value::as_array) {
         for u in users {
-            if let Some(id) = u.get("id").and_then(Value::as_str) {
-                let name = u
-                    .get("global_name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| u.get("username").and_then(Value::as_str))
-                    .unwrap_or("Unknown");
-                user_lookup.insert(id.to_string(), name.to_string());
+            if let Some(mu) = parse_mention_user(u) {
+                user_lookup.insert(mu.id.clone(), mu);
             }
         }
     }
@@ -366,26 +360,23 @@ fn parse_ready(d: &Value) -> Option<AppEvent> {
             let is_group = kind == 3;
             let mut recipient_ids = Vec::new();
             let mut recipient_names = Vec::new();
+            let mut recipient_users = Vec::new();
 
             if let Some(rids) = ch.get("recipient_ids").and_then(Value::as_array) {
                 for rid in rids.iter().filter_map(Value::as_str) {
                     recipient_ids.push(rid.to_string());
-                    if let Some(name) = user_lookup.get(rid) {
-                        recipient_names.push(name.clone());
+                    if let Some(mu) = user_lookup.get(rid) {
+                        recipient_names.push(mu.display_name.clone());
+                        recipient_users.push(mu.clone());
                     }
                 }
             } else if let Some(recs) = ch.get("recipients").and_then(Value::as_array) {
                 for r in recs {
-                    if let Some(rid) = r.get("id").and_then(Value::as_str) {
-                        recipient_ids.push(rid.to_string());
+                    if let Some(mu) = parse_mention_user(r) {
+                        recipient_ids.push(mu.id.clone());
+                        recipient_names.push(mu.display_name.clone());
+                        recipient_users.push(mu);
                     }
-                    let name = r
-                        .get("global_name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| r.get("username").and_then(Value::as_str))
-                        .unwrap_or("Unknown");
-                    recipient_names.push(name.to_string());
                 }
             }
 
@@ -412,6 +403,7 @@ fn parse_ready(d: &Value) -> Option<AppEvent> {
                 name,
                 is_group,
                 recipient_ids,
+                recipients: recipient_users,
                 status,
                 unread: false,
             });
@@ -560,6 +552,22 @@ fn parse_member_list_update(d: &Value) -> Option<(String, Vec<Member>)> {
     Some((guild_id, members))
 }
 
+fn parse_mention_user(u: &Value) -> Option<MentionUser> {
+    let id = u.get("id")?.as_str()?.to_string();
+    let username = u.get("username")?.as_str()?.to_string();
+    let display_name = u
+        .get("global_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&username)
+        .to_string();
+    Some(MentionUser {
+        id,
+        username,
+        display_name,
+    })
+}
+
 fn parse_message(d: &Value) -> Option<Message> {
     let id = d.get("id")?.as_str()?.to_string();
     let channel_id = d.get("channel_id")?.as_str()?.to_string();
@@ -572,6 +580,11 @@ fn parse_message(d: &Value) -> Option<Message> {
         .or_else(|| author.get("username").and_then(Value::as_str))
         .unwrap_or("Unknown")
         .to_string();
+    let mentions: Vec<MentionUser> = d
+        .get("mentions")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(parse_mention_user).collect())
+        .unwrap_or_default();
     let raw_content = d.get("content").and_then(Value::as_str).unwrap_or("");
     let attachments = d
         .get("attachments")
@@ -584,7 +597,7 @@ fn parse_message(d: &Value) -> Option<Message> {
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let media = extract_media_attachments(raw_content, attachments, embeds);
-    let content = sanitize_text_message(raw_content, attachments.len()).or_else(|| {
+    let raw_cleaned = sanitize_text_message(raw_content, attachments.len()).or_else(|| {
         if !media.is_empty() {
             Some(if media.iter().any(|m| m.is_gif) {
                 "[gif]".to_string()
@@ -595,6 +608,7 @@ fn parse_message(d: &Value) -> Option<Message> {
             None
         }
     })?;
+    let content = format_incoming_mentions(&raw_cleaned, &mentions, None);
     let timestamp = d
         .get("timestamp")
         .and_then(Value::as_str)
@@ -604,13 +618,53 @@ fn parse_message(d: &Value) -> Option<Message> {
         .get("edited_timestamp")
         .map(|v| !v.is_null())
         .unwrap_or(false);
-    let reply_to = d.pointer("/referenced_message/author").and_then(|a| {
-        a.get("global_name")
+    let reply_to = if let Some(ref_val) = d.get("referenced_message").filter(|v| v.is_object()) {
+        let ref_id = ref_val
+            .get("id")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| a.get("username").and_then(Value::as_str))
-            .map(ToString::to_string)
-    });
+            .unwrap_or("")
+            .to_string();
+        let ref_author = ref_val
+            .get("author")
+            .and_then(|a| {
+                a.get("global_name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| a.get("username").and_then(Value::as_str))
+            })
+            .unwrap_or("Unknown")
+            .to_string();
+        let ref_mentions: Vec<MentionUser> = ref_val
+            .get("mentions")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(parse_mention_user).collect())
+            .unwrap_or_default();
+        let ref_content = ref_val
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let ref_att_len = ref_val
+            .get("attachments")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let formatted_ref = format_incoming_mentions(ref_content, &ref_mentions, None);
+        Some(ReplyReference {
+            message_id: ref_id,
+            author_name: ref_author,
+            content_preview: format_reply_preview(&formatted_ref, ref_att_len, 90),
+        })
+    } else if let Some(ref_id) = d
+        .pointer("/message_reference/message_id")
+        .and_then(Value::as_str)
+    {
+        Some(ReplyReference {
+            message_id: ref_id.to_string(),
+            author_name: String::new(),
+            content_preview: String::new(),
+        })
+    } else {
+        None
+    };
 
     Some(Message {
         id,
@@ -621,6 +675,7 @@ fn parse_message(d: &Value) -> Option<Message> {
         timestamp,
         edited,
         reply_to,
+        mentions,
         media,
     })
 }
