@@ -58,6 +58,11 @@ pub fn draw(frame: &mut Frame, app: &App) -> DrawOutput {
                 draw_audio_levels_submenu(frame, app, area);
             } else if app.audio_menu.open {
                 draw_audio_submenu(frame, app, area);
+            } else if app.media_zoomed {
+                out.media.clear();
+                if let Some(zoom_placement) = draw_media_lightbox(frame, app, area) {
+                    out.media.push(zoom_placement);
+                }
             }
             out
         }
@@ -338,8 +343,14 @@ fn draw_main_bento(frame: &mut Frame, app: &App, area: Rect) -> DrawOutput {
 
 fn draw_dms_box(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == FocusPane::Dms;
+    let unread_dms = app.unread_dm_count();
+    let title = if unread_dms > 0 {
+        format!(" DMs & Groups ({unread_dms} new) ")
+    } else {
+        " DMs & Groups ".to_string()
+    };
     let block = Block::default()
-        .title(Span::styled(" DMs & Groups ", Theme::title_style(focused)))
+        .title(Span::styled(title, Theme::title_style(focused)))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Theme::border_style(focused))
@@ -370,8 +381,20 @@ fn draw_dms_box(frame: &mut Frame, app: &App, area: Rect) {
                     Span::styled(prefix, Style::default().fg(Theme::TEXT_DIM)),
                     Span::styled(dm.name.as_str(), name_style),
                 ];
-                if dm.unread {
-                    spans.push(Span::styled(" •", Style::default().fg(Theme::ACCENT)));
+                if dm.mention_count > 0 {
+                    spans.push(Span::styled(
+                        format!(" @{}", dm.mention_count),
+                        Style::default()
+                            .fg(Theme::DND)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                } else if dm.unread {
+                    spans.push(Span::styled(
+                        " •",
+                        Style::default()
+                            .fg(Theme::ONLINE)
+                            .add_modifier(Modifier::BOLD),
+                    ));
                 }
                 ListItem::new(Line::from(spans))
             })
@@ -391,8 +414,14 @@ fn draw_dms_box(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_servers_box(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == FocusPane::Servers;
+    let unread_total = app.unread_guild_channel_count();
+    let title = if unread_total > 0 {
+        format!(" Servers ({unread_total} new) ")
+    } else {
+        " Servers ".to_string()
+    };
     let block = Block::default()
-        .title(Span::styled(" Servers ", Theme::title_style(focused)))
+        .title(Span::styled(title, Theme::title_style(focused)))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Theme::border_style(focused))
@@ -410,7 +439,9 @@ fn draw_servers_box(frame: &mut Frame, app: &App, area: Rect) {
                 ServerRow::GuildHeader { guild_idx } => {
                     let g = &app.guilds[*guild_idx];
                     let chevron = if g.expanded { "▾ " } else { "▸ " };
-                    ListItem::new(Line::from(vec![
+                    let g_unread = g.channels.iter().filter(|c| c.unread).count();
+                    let g_mentions: u32 = g.channels.iter().map(|c| c.mention_count).sum();
+                    let mut spans = vec![
                         Span::styled(chevron, Style::default().fg(Theme::ACCENT)),
                         Span::styled(
                             g.name.as_str(),
@@ -418,7 +449,23 @@ fn draw_servers_box(frame: &mut Frame, app: &App, area: Rect) {
                                 .fg(Theme::TEXT)
                                 .add_modifier(Modifier::BOLD),
                         ),
-                    ]))
+                    ];
+                    if g_mentions > 0 {
+                        spans.push(Span::styled(
+                            format!(" @{g_mentions}"),
+                            Style::default()
+                                .fg(Theme::DND)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    } else if g_unread > 0 {
+                        spans.push(Span::styled(
+                            format!(" •{g_unread}"),
+                            Style::default()
+                                .fg(Theme::ONLINE)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                    ListItem::new(Line::from(spans))
                 }
                 ServerRow::Channel {
                     guild_idx,
@@ -429,18 +476,34 @@ fn draw_servers_box(frame: &mut Frame, app: &App, area: Rect) {
                         ChannelKind::Text => {
                             let is_active =
                                 app.active_chat.as_ref().map(|c| c.channel_id()) == Some(&ch.id);
-                            let style = if is_active {
+                            let style = if is_active || ch.unread {
                                 Style::default()
                                     .fg(Theme::TEXT)
                                     .add_modifier(Modifier::BOLD)
                             } else {
                                 Style::default().fg(Theme::TEXT_MUTED)
                             };
-                            ListItem::new(Line::from(vec![
+                            let mut spans = vec![
                                 Span::raw("  "),
                                 Span::styled("# ", Style::default().fg(Theme::TEXT_DIM)),
                                 Span::styled(ch.name.as_str(), style),
-                            ]))
+                            ];
+                            if ch.mention_count > 0 {
+                                spans.push(Span::styled(
+                                    format!(" @{}", ch.mention_count),
+                                    Style::default()
+                                        .fg(Theme::DND)
+                                        .add_modifier(Modifier::BOLD),
+                                ));
+                            } else if ch.unread {
+                                spans.push(Span::styled(
+                                    " •",
+                                    Style::default()
+                                        .fg(Theme::ONLINE)
+                                        .add_modifier(Modifier::BOLD),
+                                ));
+                            }
+                            ListItem::new(Line::from(spans))
                         }
                         ChannelKind::Voice => {
                             let joined = app.voice_state.channel_id() == Some(ch.id.as_str());
@@ -531,11 +594,23 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> (Vec<MediaGraphics
     let has_historical_bar = hist.viewing_historical;
     let has_mention_bar = !mention_suggestions.is_empty();
     let has_reply_bar = app.replying_to.is_some();
-    let media_height = if !preview_items.is_empty() && inner.height >= 14 {
+    let media_height = if !preview_items.is_empty() && !app.media_zoomed && inner.height >= 14 {
         9u16
     } else {
         0u16
     };
+
+    // Dynamically size the composer box (1..=5 visible wrapped text lines) so long
+    // drafts wrap cleanly and remain 100% readable past the textbox width!
+    let composer_inner_w = inner.width.saturating_sub(2).max(1) as usize;
+    let (wrapped_input, cursor_row, cursor_col) =
+        wrap_composer_text(&app.input_buffer, app.input_cursor, composer_inner_w);
+    let max_input_lines = inner
+        .height
+        .saturating_sub(media_height + u16::from(has_historical_bar) + u16::from(has_reply_bar) + u16::from(has_mention_bar) + 5)
+        .clamp(1, 5) as usize;
+    let input_visible_lines = wrapped_input.len().clamp(1, max_input_lines);
+    let input_box_height = (input_visible_lines as u16) + 2;
 
     let [
         messages_area,
@@ -552,7 +627,7 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> (Vec<MediaGraphics
             Constraint::Length(u16::from(has_historical_bar)),
             Constraint::Length(u16::from(has_reply_bar)),
             Constraint::Length(u16::from(has_mention_bar)),
-            Constraint::Length(3),
+            Constraint::Length(input_box_height),
         ])
         .areas(inner);
 
@@ -759,7 +834,7 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> (Vec<MediaGraphics
         let shown = &preview_items[window_start..window_start + tile_count];
 
         let strip_title = format!(
-            " Visible Media ({}/{total_vis}) · [/]: Cycle · Shift+P: Hide ",
+            " Visible Media ({}/{total_vis}) · Shift+Z: Zoom · [/]: Cycle · Shift+P: Hide ",
             active_idx + 1
         );
         let strip_block = Block::default()
@@ -930,7 +1005,7 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> (Vec<MediaGraphics
         );
     }
 
-    // 6. Input composer bar
+    // 6. Auto-wrapping & vertically scrolling Input Composer bar
     let placeholder = if focused && app.chat_composing {
         "Type message (@user + Tab to mention, Enter to send, Esc to browse)...".to_string()
     } else {
@@ -939,7 +1014,8 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> (Vec<MediaGraphics
             None => "Select a DM or channel...".to_string(),
         }
     };
-    let input_block = Block::default()
+    let char_count = app.input_buffer.chars().count();
+    let mut input_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(if focused && app.chat_composing {
@@ -949,20 +1025,46 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> (Vec<MediaGraphics
         } else {
             Style::default().fg(Theme::BORDER_IDLE)
         });
+    if char_count > 40 {
+        let count_color = if char_count > 2000 {
+            Theme::DND
+        } else {
+            Theme::TEXT_DIM
+        };
+        input_block = input_block.title_bottom(
+            Line::styled(format!(" {char_count}/2000 "), Style::default().fg(count_color))
+                .alignment(Alignment::Right),
+        );
+    }
 
-    let input_text = if app.input_buffer.is_empty() {
-        Line::styled(placeholder, Style::default().fg(Theme::TEXT_DIM))
+    let (input_lines, visible_cursor_y): (Vec<Line>, u16) = if app.input_buffer.is_empty() {
+        (
+            vec![Line::styled(placeholder, Style::default().fg(Theme::TEXT_DIM))],
+            0,
+        )
     } else {
-        Line::styled(app.input_buffer.as_str(), Style::default().fg(Theme::TEXT))
+        let vis_rows = input_area.height.saturating_sub(2).max(1) as usize;
+        let scroll_top = if cursor_row >= vis_rows {
+            cursor_row + 1 - vis_rows
+        } else {
+            0
+        };
+        let end = (scroll_top + vis_rows).min(wrapped_input.len());
+        let lines = wrapped_input[scroll_top..end]
+            .iter()
+            .map(|row| Line::styled(row.as_str(), Style::default().fg(Theme::TEXT)))
+            .collect();
+        (lines, cursor_row.saturating_sub(scroll_top) as u16)
     };
 
-    let input_widget = Paragraph::new(input_text).block(input_block);
+    let input_widget = Paragraph::new(input_lines).block(input_block);
     frame.render_widget(input_widget, input_area);
 
-    if focused && app.chat_composing && !app.has_modal_open() {
-        let cursor_x = (input_area.x + 1 + app.input_cursor as u16)
+    if focused && app.chat_composing && !app.has_modal_open() && !app.media_zoomed {
+        let cursor_x = (input_area.x + 1 + cursor_col as u16)
             .min(input_area.x + input_area.width.saturating_sub(2));
-        let cursor_y = input_area.y + 1;
+        let cursor_y = (input_area.y + 1 + visible_cursor_y)
+            .min(input_area.y + input_area.height.saturating_sub(2));
         frame.set_cursor_position((cursor_x, cursor_y));
     }
 
@@ -1239,6 +1341,153 @@ fn draw_members_box(frame: &mut Frame, app: &App, area: Rect) {
     if let Some(footer) = audio_footer_area {
         draw_members_audio_footer(frame, app, footer);
     }
+}
+
+/// Large full-terminal Lightbox overlay (`Shift + Z`) for inspecting images & GIFs clearly.
+fn draw_media_lightbox(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+) -> Option<MediaGraphicsPlacement> {
+    let items = app.preview_media_items();
+    if items.is_empty() {
+        return None;
+    }
+    let idx = app.selected_media_idx.min(items.len() - 1);
+    let (author, att, decoded) = &items[idx];
+
+    let modal_w = area.width.saturating_sub(4).max(24);
+    let modal_h = area.height.saturating_sub(2).max(12);
+    let rect = centered_rect_exact(area, modal_w, modal_h);
+    frame.render_widget(Clear, rect);
+
+    let kind = if att.is_gif { "GIF" } else { "IMG" };
+    let title = format!(
+        " 🔍 {kind} ({}/{}): {} (by {author}) · ←/→: Cycle · Shift+Z / Esc: Close ",
+        idx + 1,
+        items.len(),
+        att.filename
+    );
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(Theme::TEXT)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_alignment(Alignment::Center)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(Theme::BORDER_ACTIVE))
+        .style(Style::default().bg(Theme::MODAL_BG));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let Some(decoded) = decoded else {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                "Loading full-size preview...",
+                Style::default().fg(Theme::TEXT_MUTED),
+            ))
+            .alignment(Alignment::Center),
+            inner,
+        );
+        return None;
+    };
+
+    let f_idx = app.media_frame_idx % decoded.frames.len().max(1);
+    let frame_data = &decoded.frames[f_idx];
+
+    if app.caps.supports_kitty_graphics && inner.width >= 10 && inner.height >= 6 {
+        // Fit image preserving natural aspect ratio inside terminal cells (cell aspect ~1:2).
+        let img_w = frame_data.width.max(1) as f64;
+        let img_h = frame_data.height.max(1) as f64;
+        let max_c = inner.width as f64;
+        let max_r = inner.height as f64;
+        // Effective visual ratio in cells: cols / rows ≈ (img_w / img_h) * 2.0
+        let target_cell_ratio = (img_w / img_h) * 2.0;
+        let (cols, rows) = if max_c / max_r > target_cell_ratio {
+            let r = max_r;
+            let c = (r * target_cell_ratio).clamp(4.0, max_c);
+            (c.round() as u16, r.round() as u16)
+        } else {
+            let c = max_c;
+            let r = (c / target_cell_ratio).clamp(3.0, max_r);
+            (c.round() as u16, r.round() as u16)
+        };
+        let target_rect = centered_rect_exact(inner, cols, rows);
+        return Some(MediaGraphicsPlacement {
+            cache_key: format!("zoom::{}", decoded.url),
+            frame_idx: f_idx,
+            png_bytes: frame_data.png_bytes.clone(),
+            col: target_rect.x,
+            row: target_rect.y,
+            cols: target_rect.width,
+            rows: target_rect.height,
+        });
+    }
+
+    // High-resolution TrueColor half-block fallback for non-Kitty terminals
+    let half_lines: Vec<Line> = frame_data
+        .large_half_block_rows
+        .iter()
+        .take(inner.height as usize)
+        .map(|row| {
+            Line::from(
+                row.iter()
+                    .take(inner.width as usize)
+                    .map(|&((tr, tg, tb), (br, bg, bb))| {
+                        Span::styled(
+                            "▀",
+                            Style::default()
+                                .fg(Color::Rgb(tr, tg, tb))
+                                .bg(Color::Rgb(br, bg, bb)),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(half_lines).alignment(Alignment::Center), inner);
+    None
+}
+
+/// Wraps composer text cleanly to `inner_width` and computes the exact `(row, col)`
+/// cursor coordinates so typing long messages stays 100% readable and editable.
+fn wrap_composer_text(text: &str, cursor_char_idx: usize, inner_width: usize) -> (Vec<String>, usize, usize) {
+    let w = inner_width.max(1);
+    let mut rows = vec![String::new()];
+    let mut cur_w = 0usize;
+    let mut cursor_row = 0usize;
+    let mut cursor_col = 0usize;
+    let mut char_pos = 0usize;
+
+    for ch in text.chars() {
+        if char_pos == cursor_char_idx {
+            cursor_row = rows.len() - 1;
+            cursor_col = cur_w;
+        }
+        if ch == '\n' {
+            rows.push(String::new());
+            cur_w = 0;
+        } else {
+            let cw = Span::raw(ch.to_string()).width().max(1);
+            if cur_w + cw > w && cur_w > 0 {
+                rows.push(String::new());
+                cur_w = 0;
+            }
+            rows.last_mut().unwrap().push(ch);
+            cur_w += cw;
+        }
+        char_pos += 1;
+    }
+
+    if cursor_char_idx >= char_pos {
+        cursor_row = rows.len() - 1;
+        cursor_col = cur_w;
+    }
+
+    (rows, cursor_row, cursor_col)
 }
 
 fn draw_search_popup(frame: &mut Frame, app: &App, area: Rect) {
@@ -1567,7 +1816,7 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     let hints = if app.screen == Screen::Main {
-        "  S+←→:Box  r:Reply  @+Tab:Ping  S+P:Media  S+S:Search  S+O:Levels  S+Q:Quit"
+        "  S+←→:Box  r:Reply  @+Tab:Ping  S+P:Media  S+Z:Zoom  S+S:Search  S+O:Levels  S+Q:Quit"
     } else {
         ""
     };
@@ -1891,5 +2140,41 @@ mod tests {
         assert!(members_text.contains("TX "));
         assert!(members_text.contains("RX "));
         assert!(members_text.contains("In:100% Out:100%"));
+    }
+
+    #[test]
+    fn long_composer_draft_wraps_and_scrolls_and_zoom_lightbox_renders_large() {
+        let mut app = App::new(caps(true), true, PersistedState::default());
+        app.chat_composing = true;
+        // Build a 180-char draft much longer than the chat composer width (~58 cols)
+        let long_draft = "This is a very long message being typed into the rustcord composer box so we can verify that the tail end of the text remains completely readable: TAIL_END_VISIBLE_12345";
+        app.input_buffer = long_draft.into();
+        app.input_cursor = long_draft.chars().count();
+
+        let backend = TestBackend::new(110, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut out = DrawOutput::default();
+        terminal
+            .draw(|f| {
+                out = draw(f, &app);
+            })
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("TAIL_END_VISIBLE_12345"));
+        assert!(rendered.contains("/2000"));
+
+        // Test Shift+Z zoomed media lightbox emits a large Kitty Graphics placement!
+        app.chat_composing = false;
+        app.toggle_media_zoom();
+        terminal
+            .draw(|f| {
+                out = draw(f, &app);
+            })
+            .unwrap();
+        assert_eq!(out.media.len(), 1);
+        assert!(out.media[0].rows >= 15);
+        assert!(out.media[0].cols >= 30);
+        let zoomed_text = buffer_text(&terminal);
+        assert!(zoomed_text.contains("Shift+Z / Esc: Close"));
     }
 }

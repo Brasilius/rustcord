@@ -282,6 +282,21 @@ impl DiscordRest {
         raw.into_model()
             .ok_or_else(|| anyhow!("sent message had empty displayable text"))
     }
+
+    /// Acknowledges read state up to `message_id` on Discord so unread dots stay synced across clients.
+    pub async fn ack_message(&self, channel_id: &str, message_id: &str) -> Result<()> {
+        let _ = self
+            .client
+            .post(format!(
+                "{DISCORD_API_BASE}/channels/{channel_id}/messages/{message_id}/ack"
+            ))
+            .header(AUTHORIZATION, self.auth_header()?)
+            .header(CONTENT_TYPE, "application/json")
+            .json(&json!({ "token": serde_json::Value::Null }))
+            .send()
+            .await?;
+        Ok(())
+    }
 }
 
 fn parse_retry_after(body: &str) -> Option<f64> {

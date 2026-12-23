@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -48,6 +49,10 @@ pub struct PersistedState {
     pub input_volume_pct: u16,
     #[serde(default = "default_volume_pct")]
     pub output_volume_pct: u16,
+    /// channel_id -> last seen message Snowflake ID, used to detect messages
+    /// that arrived while the TUI was closed.
+    #[serde(default)]
+    pub last_read_message_ids: HashMap<String, String>,
 }
 
 fn default_volume_pct() -> u16 {
@@ -65,6 +70,7 @@ impl Default for PersistedState {
             selected_output_device_id: None,
             input_volume_pct: 100,
             output_volume_pct: 100,
+            last_read_message_ids: HashMap::new(),
         }
     }
 }
@@ -127,6 +133,7 @@ mod tests {
             selected_output_device_id: Some("headphones".into()),
             input_volume_pct: 65,
             output_volume_pct: 80,
+            last_read_message_ids: HashMap::from([("c_42".into(), "123456789".into())]),
         };
 
         save_state_to(&path, &original).unwrap();

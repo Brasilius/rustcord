@@ -69,7 +69,11 @@ pub struct DmChannel {
     #[serde(default)]
     pub recipients: Vec<MentionUser>,
     pub status: OnlineStatus,
+    #[serde(default)]
+    pub last_message_id: Option<String>,
     pub unread: bool,
+    #[serde(default)]
+    pub mention_count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +102,19 @@ pub struct Channel {
     pub name: String,
     pub kind: ChannelKind,
     pub position: i32,
+    #[serde(default)]
+    pub last_message_id: Option<String>,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub mention_count: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReadStateEntry {
+    pub channel_id: String,
+    pub last_message_id: Option<String>,
+    pub mention_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,6 +327,7 @@ pub enum AppEvent {
         dms: Vec<DmChannel>,
         guilds: Vec<Guild>,
         voice_states: Vec<VoiceStatePayload>,
+        read_states: Vec<ReadStateEntry>,
     },
     MessagesLoaded {
         channel_id: String,

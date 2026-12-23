@@ -273,6 +273,10 @@ pub enum AppAction {
         content: String,
         reply_to_message_id: Option<String>,
     },
+    AckMessage {
+        channel_id: String,
+        message_id: String,
+    },
     JoinVoice {
         guild_id: String,
         channel_id: String,
@@ -360,12 +364,16 @@ pub struct App {
     // Search popup (`Shift + S`)
     pub search_popup: SearchPopupState,
 
-    // Image & GIF support (global toggle, default OFF, toggled via `Shift + P`)
+    // Image & GIF support (global toggle, default OFF, toggled via `Shift + P`, zoom via `Shift + Z`)
     pub media_enabled: bool,
+    pub media_zoomed: bool,
     pub media_cache: HashMap<String, Arc<DecodedMedia>>,
     pub media_loading: HashSet<String>,
     pub media_frame_idx: usize,
     pub selected_media_idx: usize,
+
+    // Per-channel last read message IDs (persisted across restarts)
+    pub last_read_message_ids: HashMap<String, String>,
 
     // Status banner
     pub status_message: String,
@@ -391,6 +399,7 @@ impl App {
         let initial_focus = FocusPane::from_saved(persisted.focus);
         let input_volume_pct = persisted.input_volume_pct.min(200);
         let output_volume_pct = persisted.output_volume_pct.min(200);
+        let last_read_message_ids = persisted.last_read_message_ids.clone();
 
         let mut app = Self {
             screen: if demo_mode {
@@ -438,10 +447,12 @@ impl App {
             output_volume_pct,
             search_popup: SearchPopupState::default(),
             media_enabled: false, // Explicitly OFF by default; toggled via Shift+P
+            media_zoomed: false,
             media_cache: HashMap::new(),
             media_loading: HashSet::new(),
             media_frame_idx: 0,
             selected_media_idx: 0,
+            last_read_message_ids,
             status_message: "Ready".to_string(),
             status_is_error: false,
         };
@@ -493,11 +504,99 @@ impl App {
             selected_output_device_id: self.audio_devices.current_output().map(|d| d.id.clone()),
             input_volume_pct: self.input_volume_pct,
             output_volume_pct: self.output_volume_pct,
+            last_read_message_ids: self.last_read_message_ids.clone(),
         }
     }
 
     pub fn has_modal_open(&self) -> bool {
         self.audio_menu.open || self.audio_levels_menu.open || self.search_popup.open
+    }
+
+    /// Total unread DMs count for sidebar header badge.
+    pub fn unread_dm_count(&self) -> usize {
+        self.dms.iter().filter(|d| d.unread).count()
+    }
+
+    /// Total unread text channels across all servers.
+    pub fn unread_guild_channel_count(&self) -> usize {
+        self.guilds
+            .iter()
+            .flat_map(|g| g.channels.iter())
+            .filter(|c| c.unread)
+            .count()
+    }
+
+    /// Marks a channel as read up to `message_id`, updates persisted state, and emits Discord ACK.
+    fn mark_channel_read(&mut self, channel_id: &str, latest_msg_id: Option<&str>) -> Vec<AppAction> {
+        let mut ack_id = latest_msg_id.map(ToString::to_string);
+
+        for dm in &mut self.dms {
+            if dm.id == channel_id {
+                dm.unread = false;
+                dm.mention_count = 0;
+                if ack_id.is_none() {
+                    ack_id = dm.last_message_id.clone();
+                } else {
+                    dm.last_message_id = ack_id.clone();
+                }
+            }
+        }
+        for g in &mut self.guilds {
+            for ch in &mut g.channels {
+                if ch.id == channel_id {
+                    ch.unread = false;
+                    ch.mention_count = 0;
+                    if ack_id.is_none() {
+                        ack_id = ch.last_message_id.clone();
+                    } else {
+                        ch.last_message_id = ack_id.clone();
+                    }
+                }
+            }
+        }
+
+        let mut actions = Vec::new();
+        if let Some(msg_id) = ack_id {
+            let should_advance = self
+                .last_read_message_ids
+                .get(channel_id)
+                .map_or(true, |prev| is_newer_snowflake(&msg_id, prev));
+            if should_advance {
+                self.last_read_message_ids
+                    .insert(channel_id.to_string(), msg_id.clone());
+                if !self.demo_mode {
+                    actions.push(AppAction::AckMessage {
+                        channel_id: channel_id.to_string(),
+                        message_id: msg_id,
+                    });
+                }
+            }
+        }
+        actions
+    }
+
+    /// Marks a non-active channel as unread when a new message arrives.
+    fn mark_channel_unread(&mut self, channel_id: &str, message_id: &str, mentioned_me: bool) {
+        for dm in &mut self.dms {
+            if dm.id == channel_id {
+                dm.unread = true;
+                dm.last_message_id = Some(message_id.to_string());
+                if mentioned_me {
+                    dm.mention_count = dm.mention_count.saturating_add(1);
+                }
+            }
+        }
+        for g in &mut self.guilds {
+            for ch in &mut g.channels {
+                if ch.id == channel_id {
+                    ch.unread = true;
+                    ch.last_message_id = Some(message_id.to_string());
+                    if mentioned_me {
+                        ch.mention_count = ch.mention_count.saturating_add(1);
+                    }
+                }
+            }
+        }
     }
 
     fn record_user(&mut self, id: String, username: String, display_name: String) {
@@ -624,7 +723,9 @@ impl App {
                     display_name: "Alex".into(),
                 }],
                 status: OnlineStatus::Online,
+                last_message_id: Some("200010".into()),
                 unread: true,
+                mention_count: 1,
             },
             DmChannel {
                 id: "dm_core".into(),
@@ -649,7 +750,9 @@ impl App {
                     },
                 ],
                 status: OnlineStatus::Online,
+                last_message_id: None,
                 unread: false,
+                mention_count: 0,
             },
             DmChannel {
                 id: "dm_maya".into(),
@@ -662,7 +765,9 @@ impl App {
                     display_name: "Maya".into(),
                 }],
                 status: OnlineStatus::Idle,
+                last_message_id: None,
                 unread: false,
+                mention_count: 0,
             },
         ];
 
@@ -678,6 +783,9 @@ impl App {
                         name: "general".into(),
                         kind: ChannelKind::Text,
                         position: 0,
+                        last_message_id: Some("m3".into()),
+                        unread: false,
+                        mention_count: 0,
                     },
                     Channel {
                         id: "c_tui".into(),
@@ -685,6 +793,9 @@ impl App {
                         name: "ratatui-dev".into(),
                         kind: ChannelKind::Text,
                         position: 1,
+                        last_message_id: Some("200020".into()),
+                        unread: true,
+                        mention_count: 0,
                     },
                     Channel {
                         id: "vc_lounge".into(),
@@ -692,6 +803,9 @@ impl App {
                         name: "Voice Lounge".into(),
                         kind: ChannelKind::Voice,
                         position: 2,
+                        last_message_id: None,
+                        unread: false,
+                        mention_count: 0,
                     },
                     Channel {
                         id: "vc_standup".into(),
@@ -699,6 +813,9 @@ impl App {
                         name: "Standup".into(),
                         kind: ChannelKind::Voice,
                         position: 3,
+                        last_message_id: None,
+                        unread: false,
+                        mention_count: 0,
                     },
                 ],
                 members: vec![
@@ -745,6 +862,9 @@ impl App {
                         name: "lobby".into(),
                         kind: ChannelKind::Text,
                         position: 0,
+                        last_message_id: None,
+                        unread: false,
+                        mention_count: 0,
                     },
                     Channel {
                         id: "vc_squad".into(),
@@ -752,6 +872,9 @@ impl App {
                         name: "Squad Comms".into(),
                         kind: ChannelKind::Voice,
                         position: 1,
+                        last_message_id: None,
+                        unread: false,
+                        mention_count: 0,
                     },
                 ],
                 members: vec![
@@ -1663,6 +1786,7 @@ impl App {
                 dms,
                 guilds,
                 voice_states,
+                read_states,
             } => {
                 let uname = user.display_name().to_string();
                 self.current_user = Some(user);
@@ -1672,6 +1796,63 @@ impl App {
                 self.voice_participants.clear();
                 for vs in voice_states {
                     self.apply_voice_state(vs);
+                }
+
+                // Reconcile Discord READY.read_state + local persisted last_read_message_ids
+                // so messages that arrived while rustcord was closed show unread badges immediately!
+                let rs_map: HashMap<String, (Option<String>, u32)> = read_states
+                    .into_iter()
+                    .map(|e| (e.channel_id, (e.last_message_id, e.mention_count)))
+                    .collect();
+
+                for dm in &mut self.dms {
+                    let (discord_read, mentions) = rs_map
+                        .get(&dm.id)
+                        .cloned()
+                        .unwrap_or((None, 0));
+                    let local_read = self.last_read_message_ids.get(&dm.id).cloned();
+                    let baseline = newest_snowflake_opt(discord_read.as_deref(), local_read.as_deref());
+                    if let Some(ref b) = baseline {
+                        self.last_read_message_ids
+                            .entry(dm.id.clone())
+                            .or_insert_with(|| b.clone());
+                    }
+                    dm.mention_count = mentions;
+                    dm.unread = mentions > 0
+                        || match (dm.last_message_id.as_deref(), baseline.as_deref()) {
+                            (Some(last_msg), Some(read_msg)) => is_newer_snowflake(last_msg, read_msg),
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                }
+
+                for g in &mut self.guilds {
+                    for ch in &mut g.channels {
+                        if ch.kind != ChannelKind::Text {
+                            continue;
+                        }
+                        let (discord_read, mentions) = rs_map
+                            .get(&ch.id)
+                            .cloned()
+                            .unwrap_or((None, 0));
+                        let local_read = self.last_read_message_ids.get(&ch.id).cloned();
+                        let baseline =
+                            newest_snowflake_opt(discord_read.as_deref(), local_read.as_deref());
+                        if let Some(ref b) = baseline {
+                            self.last_read_message_ids
+                                .entry(ch.id.clone())
+                                .or_insert_with(|| b.clone());
+                        }
+                        ch.mention_count = mentions;
+                        ch.unread = mentions > 0
+                            || match (ch.last_message_id.as_deref(), baseline.as_deref()) {
+                                (Some(last_msg), Some(read_msg)) => {
+                                    is_newer_snowflake(last_msg, read_msg)
+                                }
+                                // Only mark unseen guild channels unread if we have a baseline (Discord read_state or local)
+                                _ => false,
+                            };
+                    }
                 }
 
                 actions.extend(self.restore_saved_placement());
@@ -1705,7 +1886,12 @@ impl App {
                     }
                 }
 
-                self.status_message = format!("Connected as {uname}");
+                let total_unread = self.unread_dm_count() + self.unread_guild_channel_count();
+                self.status_message = if total_unread > 0 {
+                    format!("Connected as {uname} · {total_unread} unread chat(s) since last visit")
+                } else {
+                    format!("Connected as {uname}")
+                };
                 self.status_is_error = false;
             }
             AppEvent::MessagesLoaded {
@@ -1715,6 +1901,7 @@ impl App {
             } => {
                 let is_active =
                     self.active_chat.as_ref().map(ActiveChat::channel_id) == Some(channel_id.as_str());
+                let newest_id = messages.last().map(|m| m.id.clone());
                 self.messages_by_channel.insert(channel_id.clone(), messages);
                 let hist = self.channel_history.entry(channel_id.clone()).or_default();
                 hist.loading_older = false;
@@ -1728,6 +1915,8 @@ impl App {
                     self.selected_chat_msg = None;
                     self.selected_media_idx = 0;
                     self.media_frame_idx = 0;
+                    actions.extend(self.mark_channel_read(&channel_id, newest_id.as_deref()));
+                    actions.push(AppAction::SaveState(self.snapshot_persisted_state()));
                     actions.extend(self.queue_media_fetches_for_visible_chat());
                 }
             }
@@ -1869,22 +2058,39 @@ impl App {
             }
             AppEvent::MessageCreated(msg) => {
                 let ch_id = msg.channel_id.clone();
+                let msg_id = msg.id.clone();
+                let from_me = self
+                    .current_user
+                    .as_ref()
+                    .is_some_and(|u| u.id == msg.author_id);
+                let mentioned_me = self.current_user.as_ref().is_some_and(|u| {
+                    msg.mentions.iter().any(|m| m.id == u.id)
+                        || msg
+                            .content
+                            .to_ascii_lowercase()
+                            .contains(&format!("@{}", u.display_name().to_ascii_lowercase()))
+                });
+                let is_active =
+                    self.active_chat.as_ref().map(ActiveChat::channel_id) == Some(ch_id.as_str());
                 let viewing_hist = self
                     .channel_history
                     .get(&ch_id)
                     .is_some_and(|h| h.viewing_historical);
+
                 if !viewing_hist {
                     let list = self.messages_by_channel.entry(ch_id.clone()).or_default();
                     if !list.iter().any(|m| m.id == msg.id) {
                         list.push(msg);
                     }
                     self.hydrate_channel_messages(&ch_id);
-                    if self.active_chat.as_ref().map(ActiveChat::channel_id) == Some(ch_id.as_str())
-                    {
-                        actions.extend(self.queue_media_fetches_for_visible_chat());
-                    } else if let Some(dm) = self.dms.iter_mut().find(|d| d.id == ch_id) {
-                        dm.unread = true;
-                    }
+                }
+
+                if is_active && !viewing_hist {
+                    actions.extend(self.mark_channel_read(&ch_id, Some(&msg_id)));
+                    actions.push(AppAction::SaveState(self.snapshot_persisted_state()));
+                    actions.extend(self.queue_media_fetches_for_visible_chat());
+                } else if !from_me {
+                    self.mark_channel_unread(&ch_id, &msg_id, mentioned_me);
                 }
             }
             AppEvent::MessageUpdated {
@@ -2127,6 +2333,9 @@ impl App {
         if self.audio_menu.open {
             return self.handle_audio_menu_key(key);
         }
+        if self.media_zoomed {
+            return self.handle_media_zoom_key(key);
+        }
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -2193,6 +2402,9 @@ impl App {
             }
             if is_shift_char(key, 'P') {
                 return self.toggle_media_support();
+            }
+            if is_shift_char(key, 'Z') {
+                return self.toggle_media_zoom();
             }
             if is_shift_char(key, 'O') {
                 self.open_audio_levels_menu();
@@ -2528,14 +2740,53 @@ impl App {
         if self.media_enabled {
             let count = self.visible_channel_media().len();
             self.status_message = format!(
-                "Images & GIFs ON ({count} in visible chat · [/]: cycle · Shift+P: off)"
+                "Images & GIFs ON ({count} in visible chat · Shift+Z: zoom · [/]: cycle · Shift+P: off)"
             );
             self.status_is_error = false;
             self.queue_media_fetches_for_visible_chat()
         } else {
+            self.media_zoomed = false;
             self.status_message = "Images & GIFs OFF (Shift+P to enable)".into();
             self.status_is_error = false;
             Vec::new()
+        }
+    }
+
+    pub fn toggle_media_zoom(&mut self) -> Vec<AppAction> {
+        if self.media_zoomed {
+            self.media_zoomed = false;
+            self.status_message = "Closed image zoom".into();
+            return Vec::new();
+        }
+        let items = self.visible_channel_media();
+        if items.is_empty() {
+            self.status_message = "No images/GIFs in the currently visible chat view to zoom".into();
+            return Vec::new();
+        }
+        self.media_enabled = true;
+        self.media_zoomed = true;
+        self.selected_media_idx = self.selected_media_idx.min(items.len() - 1);
+        self.status_message = "Zoomed media — ←/→: cycle | Shift+Z / Esc: close".into();
+        self.queue_media_fetches_for_visible_chat()
+    }
+
+    fn handle_media_zoom_key(&mut self, key: KeyEvent) -> Vec<AppAction> {
+        if key.code == KeyCode::Esc || is_shift_char(key, 'Z') || key.code == KeyCode::Char('z') {
+            self.media_zoomed = false;
+            self.status_message = "Closed image zoom".into();
+            return Vec::new();
+        }
+        if is_shift_char(key, 'P') {
+            return self.toggle_media_support();
+        }
+        match key.code {
+            KeyCode::Left | KeyCode::Char('[') | KeyCode::Char('{') => {
+                self.cycle_visible_media(-1)
+            }
+            KeyCode::Right | KeyCode::Char(']') | KeyCode::Char('}') => {
+                self.cycle_visible_media(1)
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -2842,8 +3093,7 @@ impl App {
                 Vec::new()
             }
             KeyCode::Enter => {
-                if let Some(dm) = self.dms.get_mut(self.selected_dm) {
-                    dm.unread = false;
+                if let Some(dm) = self.dms.get(self.selected_dm).cloned() {
                     let channel_id = dm.id.clone();
                     self.active_chat = Some(ActiveChat::Dm {
                         channel_id: channel_id.clone(),
@@ -2854,10 +3104,17 @@ impl App {
                     self.selected_chat_msg = None;
                     self.replying_to = None;
                     self.selected_media_idx = 0;
+                    self.media_zoomed = false;
                     self.highlighted_message_id = None;
                     self.focus = FocusPane::Chat;
                     self.chat_composing = false;
-                    let mut actions = Vec::new();
+                    let latest = self
+                        .messages_by_channel
+                        .get(&channel_id)
+                        .and_then(|v| v.last())
+                        .map(|m| m.id.clone())
+                        .or(dm.last_message_id);
+                    let mut actions = self.mark_channel_read(&channel_id, latest.as_deref());
                     if !self.demo_mode && !self.messages_by_channel.contains_key(&channel_id) {
                         actions.push(AppAction::LoadMessages { channel_id });
                     }
@@ -2920,6 +3177,7 @@ impl App {
                 let guild_name = guild.name.clone();
                 let channel_id = channel.id.clone();
                 let channel_name = channel.name.clone();
+                let ch_last_msg = channel.last_message_id.clone();
                 self.active_chat = Some(ActiveChat::GuildChannel {
                     guild_id: guild_id.clone(),
                     guild_name,
@@ -2930,11 +3188,18 @@ impl App {
                 self.selected_chat_msg = None;
                 self.replying_to = None;
                 self.selected_media_idx = 0;
+                self.media_zoomed = false;
                 self.highlighted_message_id = None;
                 self.focus = FocusPane::Chat;
                 self.chat_composing = false;
 
-                let mut acts = Vec::new();
+                let latest = self
+                    .messages_by_channel
+                    .get(&channel_id)
+                    .and_then(|v| v.last())
+                    .map(|m| m.id.clone())
+                    .or(ch_last_msg);
+                let mut acts = self.mark_channel_read(&channel_id, latest.as_deref());
                 if !self.demo_mode {
                     acts.push(AppAction::SubscribeGuild {
                         guild_id,
@@ -3169,6 +3434,16 @@ impl App {
                     }
                     Vec::new()
                 }
+                KeyCode::Home => {
+                    self.mention_tab = None;
+                    self.input_cursor = 0;
+                    Vec::new()
+                }
+                KeyCode::End => {
+                    self.mention_tab = None;
+                    self.input_cursor = self.input_buffer.chars().count();
+                    Vec::new()
+                }
                 KeyCode::Backspace => {
                     self.mention_tab = None;
                     if self.input_cursor > 0 {
@@ -3313,6 +3588,28 @@ impl App {
             }
             _ => Vec::new(),
         }
+    }
+}
+
+fn is_newer_snowflake(candidate: &str, baseline: &str) -> bool {
+    match (candidate.parse::<u64>(), baseline.parse::<u64>()) {
+        (Ok(c), Ok(b)) => c > b,
+        _ => candidate != baseline && candidate > baseline,
+    }
+}
+
+fn newest_snowflake_opt(a: Option<&str>, b: Option<&str>) -> Option<String> {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if is_newer_snowflake(x, y) {
+                Some(x.to_string())
+            } else {
+                Some(y.to_string())
+            }
+        }
+        (Some(x), None) => Some(x.to_string()),
+        (None, Some(y)) => Some(y.to_string()),
+        (None, None) => None,
     }
 }
 
@@ -3558,6 +3855,7 @@ mod tests {
             selected_output_device_id: None,
             input_volume_pct: 70,
             output_volume_pct: 55,
+            last_read_message_ids: HashMap::new(),
         };
         let app = App::new(test_caps(), true, saved);
         assert_eq!(app.focus, FocusPane::Dms);
@@ -3728,5 +4026,103 @@ mod tests {
         assert!(present_acts
             .iter()
             .any(|a| matches!(a, AppAction::LoadMessages { .. })));
+    }
+
+    #[test]
+    fn shift_z_opens_and_cycles_zoomed_media_lightbox() {
+        let mut app = App::new(test_caps(), true, PersistedState::default());
+        assert!(!app.media_zoomed);
+
+        // Shift+Z auto-enables media and enters zoomed lightbox
+        app.handle_key(shift_key(KeyCode::Char('Z')));
+        assert!(app.media_enabled);
+        assert!(app.media_zoomed);
+        assert_eq!(app.selected_media_idx, 0);
+
+        // Right arrow cycles inside lightbox
+        app.handle_key(key(KeyCode::Right));
+        assert_eq!(app.selected_media_idx, 1);
+
+        // Esc closes lightbox cleanly while keeping media toggle enabled
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.media_zoomed);
+        assert!(app.media_enabled);
+    }
+
+    #[test]
+    fn detects_unread_messages_arrived_while_tui_was_closed() {
+        let mut persisted = PersistedState::default();
+        persisted
+            .last_read_message_ids
+            .insert("dm_1".into(), "1000".into());
+        persisted
+            .last_read_message_ids
+            .insert("ch_1".into(), "2000".into());
+        persisted
+            .last_read_message_ids
+            .insert("ch_2".into(), "3000".into());
+
+        let mut app = App::new(test_caps(), false, persisted);
+        app.handle_event(AppEvent::GatewayReady {
+            user: User {
+                id: "u_me".into(),
+                username: "me".into(),
+                global_name: None,
+                discriminator: None,
+                status: OnlineStatus::Online,
+            },
+            dms: vec![DmChannel {
+                id: "dm_1".into(),
+                name: "Alex".into(),
+                is_group: false,
+                recipient_ids: vec!["100001".into()],
+                recipients: Vec::new(),
+                status: OnlineStatus::Online,
+                last_message_id: Some("1050".into()), // Newer than 1000 -> unread!
+                unread: false,
+                mention_count: 0,
+            }],
+            guilds: vec![Guild {
+                id: "g_1".into(),
+                name: "Dev".into(),
+                expanded: false,
+                channels: vec![
+                    Channel {
+                        id: "ch_1".into(),
+                        guild_id: Some("g_1".into()),
+                        name: "general".into(),
+                        kind: ChannelKind::Text,
+                        position: 0,
+                        last_message_id: Some("2500".into()), // Newer than 2000 -> unread!
+                        unread: false,
+                        mention_count: 0,
+                    },
+                    Channel {
+                        id: "ch_2".into(),
+                        guild_id: Some("g_1".into()),
+                        name: "quiet".into(),
+                        kind: ChannelKind::Text,
+                        position: 1,
+                        last_message_id: Some("3000".into()), // Equal -> read!
+                        unread: false,
+                        mention_count: 0,
+                    },
+                ],
+                members: Vec::new(),
+            }],
+            voice_states: Vec::new(),
+            read_states: vec![crate::model::ReadStateEntry {
+                channel_id: "ch_1".into(),
+                last_message_id: Some("2000".into()),
+                mention_count: 2,
+            }],
+        });
+
+        assert!(app.dms[0].unread);
+        assert!(app.guilds[0].channels[0].unread);
+        assert_eq!(app.guilds[0].channels[0].mention_count, 2);
+        assert!(!app.guilds[0].channels[1].unread);
+        assert_eq!(app.unread_dm_count(), 1);
+        assert_eq!(app.unread_guild_channel_count(), 1);
     }
 }

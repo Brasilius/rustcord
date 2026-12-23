@@ -75,6 +75,7 @@ fn print_help() {
            ↑ / ↓ + Enter     Navigate/select items (in Chat: Enter/i composes, r replies, @+Tab mentions)\n\
            Shift + S         Open Search Bar popup for the focused bento box\n\
            Shift + P         Toggle inline Image & GIF support for visible chat ([/] to cycle)\n\
+           Shift + Z         Zoom / enlarge the selected image or GIF in a full lightbox\n\
            Shift + O         Open Audio Levels (Input & Output volume) sub-menu\n\
            Shift + A         Open rotational Mic & Speaker device sub-menu\n\
            Shift + V         Toggle right panel between VC Members and Server Members\n\
@@ -566,6 +567,16 @@ fn execute_actions(
                         {
                             let _ = tx.send(AppEvent::ErrorNotice(format!("Send failed: {err}")));
                         }
+                    });
+                }
+            }
+            AppAction::AckMessage {
+                channel_id,
+                message_id,
+            } => {
+                if let Some(client) = rest_client.clone() {
+                    tokio::spawn(async move {
+                        let _ = client.ack_message(&channel_id, &message_id).await;
                     });
                 }
             }

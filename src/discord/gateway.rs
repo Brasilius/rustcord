@@ -18,7 +18,7 @@ use crate::discord::{
 };
 use crate::model::{
     AppEvent, Channel, ChannelKind, DmChannel, Guild, Member, MentionUser, Message, OnlineStatus,
-    ReplyReference, User, VoiceServerInfo, VoiceStatePayload,
+    ReadStateEntry, ReplyReference, User, VoiceServerInfo, VoiceStatePayload,
 };
 
 #[derive(Debug, Clone)]
@@ -398,6 +398,10 @@ fn parse_ready(d: &Value) -> Option<AppEvent> {
                 .first()
                 .and_then(|rid| presence_lookup.get(rid).copied())
                 .unwrap_or(OnlineStatus::Offline);
+            let last_message_id = ch
+                .get("last_message_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
 
             dms.push(DmChannel {
                 id: id.to_string(),
@@ -406,7 +410,9 @@ fn parse_ready(d: &Value) -> Option<AppEvent> {
                 recipient_ids,
                 recipients: recipient_users,
                 status,
+                last_message_id,
                 unread: false,
+                mention_count: 0,
             });
         }
     }
@@ -444,12 +450,19 @@ fn parse_ready(d: &Value) -> Option<AppEvent> {
                         .unwrap_or("channel")
                         .to_string();
                     let position = c.get("position").and_then(Value::as_i64).unwrap_or(0) as i32;
+                    let last_message_id = c
+                        .get("last_message_id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
                     channels.push(Channel {
                         id: cid.to_string(),
                         guild_id: Some(guild_id.to_string()),
                         name: cname,
                         kind,
                         position,
+                        last_message_id,
+                        unread: false,
+                        mention_count: 0,
                     });
                 }
             }
@@ -494,11 +507,42 @@ fn parse_ready(d: &Value) -> Option<AppEvent> {
         }
     }
 
+    // Parse Discord READY.read_state (entries may be nested under read_state.entries or a direct array)
+    let mut read_states = Vec::new();
+    let raw_read_entries = d
+        .pointer("/read_state/entries")
+        .and_then(Value::as_array)
+        .or_else(|| d.get("read_state").and_then(Value::as_array));
+    if let Some(entries) = raw_read_entries {
+        for entry in entries {
+            let Some(cid) = entry.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let last_message_id = entry
+                .get("last_message_id")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(ToString::to_string)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                });
+            let mention_count = entry
+                .get("mention_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            read_states.push(ReadStateEntry {
+                channel_id: cid.to_string(),
+                last_message_id,
+                mention_count,
+            });
+        }
+    }
+
     Some(AppEvent::GatewayReady {
         user,
         dms,
         guilds,
         voice_states,
+        read_states,
     })
 }
 
