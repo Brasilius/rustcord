@@ -1,0 +1,32 @@
+[package]
+name = "rustcord"
+version = "0.1.0"
+edition = "2024"
+description = "Minimalist Discord text & voice chat TUI client built with Ratatui for Kitty and Ghostty"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+davey = "0.2"
+dirs = "6"
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+libloading = "0.8"
+png = "0.17"
+qrcode = "0.14"
+rand = "0.8"
+ratatui = "0.30"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rsa = { version = "0.9", features = ["sha2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
