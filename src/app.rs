@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::discord::rest::{SearchApiParams, SearchApiScope};
+use crate::discord::search::ParsedSearchQuery;
 use crate::discord::{format_incoming_mentions, format_reply_preview};
 use crate::media::{DecodedMedia, demo_animated_preview};
 use crate::model::{
@@ -132,13 +134,32 @@ impl Default for AudioLevelsMenuState {
     }
 }
 
-/// Search popup accessed via `Shift + S` to filter items in the currently focused bento box.
+/// Per-channel pagination & historical time-travel state.
+#[derive(Debug, Clone, Default)]
+pub struct ChannelHistoryState {
+    pub loading_older: bool,
+    pub loading_newer: bool,
+    pub reached_beginning: bool,
+    pub viewing_historical: bool,
+    pub historical_anchor_label: Option<String>,
+}
+
+/// Search popup accessed via `Shift + S` to filter items in the currently focused bento box,
+/// or query full Discord history through time when focused on Chat.
 #[derive(Debug, Clone)]
 pub struct SearchPopupState {
     pub open: bool,
     pub scope: FocusPane,
     pub query: String,
     pub selected: usize,
+    pub remote_active: bool,
+    pub remote_loading: bool,
+    pub remote_indexing: bool,
+    pub remote_error: Option<String>,
+    pub remote_results: Vec<Message>,
+    pub remote_total: usize,
+    pub remote_offset: usize,
+    pub remote_request_id: u64,
 }
 
 impl Default for SearchPopupState {
@@ -148,6 +169,14 @@ impl Default for SearchPopupState {
             scope: FocusPane::Chat,
             query: String::new(),
             selected: 0,
+            remote_active: false,
+            remote_loading: false,
+            remote_indexing: false,
+            remote_error: None,
+            remote_results: Vec::new(),
+            remote_total: 0,
+            remote_offset: 0,
+            remote_request_id: 0,
         }
     }
 }
@@ -166,6 +195,10 @@ pub enum SearchTarget {
     },
     ChatMessage {
         msg_idx: usize,
+    },
+    RemoteChatMessage {
+        channel_id: String,
+        message_id: String,
     },
     Member {
         member_idx: usize,
@@ -213,6 +246,23 @@ pub enum AppAction {
     },
     LoadMessages {
         channel_id: String,
+    },
+    LoadOlderMessages {
+        channel_id: String,
+        before_id: String,
+    },
+    LoadNewerMessages {
+        channel_id: String,
+        after_id: String,
+    },
+    JumpToMessage {
+        channel_id: String,
+        message_id: String,
+    },
+    SearchHistory {
+        request_id: u64,
+        scope: SearchApiScope,
+        params: SearchApiParams,
     },
     SubscribeGuild {
         guild_id: String,
@@ -267,6 +317,7 @@ pub struct App {
     pub dms: Vec<DmChannel>,
     pub guilds: Vec<Guild>,
     pub messages_by_channel: HashMap<String, Vec<Message>>,
+    pub channel_history: HashMap<String, ChannelHistoryState>,
     /// Global cache of user_id -> MentionUser for reliable `@` resolution & display.
     pub known_users: HashMap<String, MentionUser>,
     /// channel_id -> list of participants in that voice channel
@@ -357,6 +408,7 @@ impl App {
             dms: Vec::new(),
             guilds: Vec::new(),
             messages_by_channel: HashMap::new(),
+            channel_history: HashMap::new(),
             known_users: HashMap::new(),
             voice_participants: HashMap::new(),
             focus: initial_focus,
@@ -743,6 +795,7 @@ impl App {
             ],
         );
 
+        let now_ms = chrono::Local::now().timestamp_millis();
         self.messages_by_channel.insert(
             "c_general".into(),
             vec![
@@ -753,6 +806,7 @@ impl App {
                     author_name: "Alex".into(),
                     content: "Welcome to rustcord — type @al + Tab in Compose to ping users!".into(),
                     timestamp: "15:20".into(),
+                    timestamp_ms: now_ms - 600_000,
                     edited: false,
                     reply_to: None,
                     mentions: Vec::new(),
@@ -765,6 +819,7 @@ impl App {
                     author_name: "Maya".into(),
                     content: "Press Shift+P to view all images/GIFs currently visible in chat, and [/] to cycle.".into(),
                     timestamp: "15:22".into(),
+                    timestamp_ms: now_ms - 300_000,
                     edited: false,
                     reply_to: None,
                     mentions: Vec::new(),
@@ -781,6 +836,7 @@ impl App {
                     author_name: "Kai".into(),
                     content: "Replying directly with full preview visible — press 'r' on a message to reply!".into(),
                     timestamp: "15:25".into(),
+                    timestamp_ms: now_ms - 60_000,
                     edited: false,
                     reply_to: Some(ReplyReference {
                         message_id: "m2".into(),
@@ -806,6 +862,7 @@ impl App {
                 author_name: "Alex".into(),
                 content: "Hey! Ready to hop in Voice Lounge?".into(),
                 timestamp: "15:18".into(),
+                timestamp_ms: now_ms - 900_000,
                 edited: false,
                 reply_to: None,
                 mentions: Vec::new(),
@@ -954,6 +1011,84 @@ impl App {
             .and_then(|c| self.messages_by_channel.get(c.channel_id()))
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    pub fn active_history_state(&self) -> ChannelHistoryState {
+        self.active_chat
+            .as_ref()
+            .and_then(|c| self.channel_history.get(c.channel_id()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Triggers automatic bidirectional history pagination when scrolling near the top
+    /// (older messages via `before=`) or near the bottom while viewing historical context
+    /// (newer messages via `after=`).
+    fn maybe_trigger_history_pagination(&mut self) -> Vec<AppAction> {
+        if self.demo_mode {
+            return Vec::new();
+        }
+        let Some(channel_id) = self.active_chat.as_ref().map(|c| c.channel_id().to_string()) else {
+            return Vec::new();
+        };
+        let msgs_len = self
+            .messages_by_channel
+            .get(&channel_id)
+            .map_or(0, Vec::len);
+        if msgs_len == 0 {
+            return Vec::new();
+        }
+
+        let oldest_id = self.messages_by_channel[&channel_id][0].id.clone();
+        let newest_id = self.messages_by_channel[&channel_id][msgs_len - 1]
+            .id
+            .clone();
+        let mut actions = Vec::new();
+
+        let hist = self.channel_history.entry(channel_id.clone()).or_default();
+
+        // Near the top of loaded history -> fetch 100 older messages.
+        let near_top = msgs_len.saturating_sub(self.chat_scroll) <= self.visible_chat_rows + 8;
+        if near_top && !hist.loading_older && !hist.reached_beginning {
+            hist.loading_older = true;
+            actions.push(AppAction::LoadOlderMessages {
+                channel_id: channel_id.clone(),
+                before_id: oldest_id,
+            });
+        }
+
+        // Viewing historical time-travel slice and scrolled near its bottom -> fetch 100 newer messages.
+        if hist.viewing_historical && !hist.loading_newer && self.chat_scroll <= 6 {
+            hist.loading_newer = true;
+            actions.push(AppAction::LoadNewerMessages {
+                channel_id,
+                after_id: newest_id,
+            });
+        }
+
+        actions
+    }
+
+    /// Exits historical time-travel view and reloads the live latest messages for the active chat.
+    pub fn jump_to_present(&mut self) -> Vec<AppAction> {
+        let Some(channel_id) = self.active_chat.as_ref().map(|c| c.channel_id().to_string()) else {
+            return Vec::new();
+        };
+        let hist = self.channel_history.entry(channel_id.clone()).or_default();
+        hist.viewing_historical = false;
+        hist.historical_anchor_label = None;
+        hist.loading_older = false;
+        hist.loading_newer = false;
+        hist.reached_beginning = false;
+        self.chat_scroll = 0;
+        self.selected_chat_msg = None;
+        self.highlighted_message_id = None;
+        self.status_message = "Returned to present (live chat)".into();
+        if self.demo_mode {
+            Vec::new()
+        } else {
+            vec![AppAction::LoadMessages { channel_id }]
+        }
     }
 
     /// Returns the slice of messages currently within the visible viewport of the Chat box
@@ -1415,16 +1550,27 @@ impl App {
                 }
             }
             FocusPane::Chat => {
-                for (m_idx, m) in self.active_messages().iter().enumerate().rev() {
-                    if q.is_empty()
-                        || m.content.to_ascii_lowercase().contains(&q)
-                        || m.author_name.to_ascii_lowercase().contains(&q)
-                    {
+                if self.search_popup.remote_active {
+                    for m in &self.search_popup.remote_results {
                         out.push(SearchMatch {
                             label: format!("{} {}: {}", m.timestamp, m.author_name, m.content),
                             detail: String::new(),
-                            target: SearchTarget::ChatMessage { msg_idx: m_idx },
+                            target: SearchTarget::RemoteChatMessage {
+                                channel_id: m.channel_id.clone(),
+                                message_id: m.id.clone(),
+                            },
                         });
+                    }
+                } else {
+                    let parsed = ParsedSearchQuery::parse(&self.search_popup.query);
+                    for (m_idx, m) in self.active_messages().iter().enumerate().rev() {
+                        if parsed.matches_local(&m.author_name, &m.content, m.timestamp_ms) {
+                            out.push(SearchMatch {
+                                label: format!("{} {}: {}", m.timestamp, m.author_name, m.content),
+                                detail: String::new(),
+                                target: SearchTarget::ChatMessage { msg_idx: m_idx },
+                            });
+                        }
                     }
                 }
             }
@@ -1565,10 +1711,17 @@ impl App {
             AppEvent::MessagesLoaded {
                 channel_id,
                 messages,
+                reached_beginning,
             } => {
                 let is_active =
                     self.active_chat.as_ref().map(ActiveChat::channel_id) == Some(channel_id.as_str());
                 self.messages_by_channel.insert(channel_id.clone(), messages);
+                let hist = self.channel_history.entry(channel_id.clone()).or_default();
+                hist.loading_older = false;
+                hist.loading_newer = false;
+                hist.reached_beginning = reached_beginning;
+                hist.viewing_historical = false;
+                hist.historical_anchor_label = None;
                 self.hydrate_channel_messages(&channel_id);
                 if is_active {
                     self.chat_scroll = 0;
@@ -1578,17 +1731,160 @@ impl App {
                     actions.extend(self.queue_media_fetches_for_visible_chat());
                 }
             }
+            AppEvent::OlderMessagesLoaded {
+                channel_id,
+                messages,
+                reached_beginning,
+            } => {
+                let is_active =
+                    self.active_chat.as_ref().map(ActiveChat::channel_id) == Some(channel_id.as_str());
+                let existing = self.messages_by_channel.entry(channel_id.clone()).or_default();
+                let existing_ids: HashSet<String> = existing.iter().map(|m| m.id.clone()).collect();
+                let mut prepended: Vec<Message> = messages
+                    .into_iter()
+                    .filter(|m| !existing_ids.contains(&m.id))
+                    .collect();
+                let prepended_count = prepended.len();
+                if prepended_count > 0 {
+                    prepended.append(existing);
+                    *existing = prepended;
+                }
+
+                let hist = self.channel_history.entry(channel_id.clone()).or_default();
+                hist.loading_older = false;
+                if reached_beginning || prepended_count == 0 {
+                    hist.reached_beginning = true;
+                }
+                self.hydrate_channel_messages(&channel_id);
+
+                // Preserve user's exact selection & scroll anchor when prepending older messages!
+                if is_active && prepended_count > 0 {
+                    if let Some(sel) = self.selected_chat_msg.as_mut() {
+                        *sel += prepended_count;
+                    }
+                    actions.extend(self.queue_media_fetches_for_visible_chat());
+                }
+            }
+            AppEvent::NewerMessagesLoaded {
+                channel_id,
+                messages,
+                reached_end,
+            } => {
+                let is_active =
+                    self.active_chat.as_ref().map(ActiveChat::channel_id) == Some(channel_id.as_str());
+                let existing = self.messages_by_channel.entry(channel_id.clone()).or_default();
+                let existing_ids: HashSet<String> = existing.iter().map(|m| m.id.clone()).collect();
+                let newer: Vec<Message> = messages
+                    .into_iter()
+                    .filter(|m| !existing_ids.contains(&m.id))
+                    .collect();
+                let appended_count = newer.len();
+                existing.extend(newer);
+
+                let hist = self.channel_history.entry(channel_id.clone()).or_default();
+                hist.loading_newer = false;
+                if reached_end || appended_count == 0 {
+                    hist.viewing_historical = false;
+                    hist.historical_anchor_label = None;
+                }
+                self.hydrate_channel_messages(&channel_id);
+
+                if is_active && appended_count > 0 {
+                    self.chat_scroll = self.chat_scroll.saturating_add(appended_count);
+                    actions.extend(self.queue_media_fetches_for_visible_chat());
+                }
+            }
+            AppEvent::HistoricalJumpLoaded {
+                channel_id,
+                target_message_id,
+                messages,
+            } => {
+                let is_active =
+                    self.active_chat.as_ref().map(ActiveChat::channel_id) == Some(channel_id.as_str());
+                self.messages_by_channel.insert(channel_id.clone(), messages);
+                self.hydrate_channel_messages(&channel_id);
+
+                let target_info = self.messages_by_channel.get(&channel_id).and_then(|list| {
+                    list.iter()
+                        .enumerate()
+                        .find(|(_, m)| m.id == target_message_id)
+                        .map(|(idx, m)| (idx, list.len(), m.timestamp.clone()))
+                });
+
+                let hist = self.channel_history.entry(channel_id.clone()).or_default();
+                hist.loading_older = false;
+                hist.loading_newer = false;
+                hist.reached_beginning = false;
+                hist.viewing_historical = true;
+                hist.historical_anchor_label = target_info.as_ref().map(|(_, _, ts)| ts.clone());
+
+                if is_active {
+                    self.highlighted_message_id = Some(target_message_id);
+                    self.selected_media_idx = 0;
+                    if let Some((idx, total, ts)) = target_info {
+                        self.selected_chat_msg = Some(idx);
+                        self.chat_scroll = total.saturating_sub(idx + 1);
+                        self.status_message =
+                            format!("Jumped to {ts} (End / Shift+J to return to present)");
+                    }
+                    self.focus = FocusPane::Chat;
+                    self.chat_composing = false;
+                    actions.extend(self.queue_media_fetches_for_visible_chat());
+                }
+            }
+            AppEvent::SearchIndexing { request_id } => {
+                if self.search_popup.remote_request_id == request_id {
+                    self.search_popup.remote_indexing = true;
+                }
+            }
+            AppEvent::SearchResultsLoaded {
+                request_id,
+                total_results,
+                offset,
+                mut hits,
+            } => {
+                if self.search_popup.remote_request_id == request_id {
+                    let known = &self.known_users;
+                    for m in hits.iter_mut() {
+                        if m.content.contains("<@") {
+                            m.content = format_incoming_mentions(&m.content, &m.mentions, Some(known));
+                        }
+                    }
+                    self.search_popup.remote_loading = false;
+                    self.search_popup.remote_indexing = false;
+                    self.search_popup.remote_error = None;
+                    self.search_popup.remote_active = true;
+                    self.search_popup.remote_total = total_results;
+                    self.search_popup.remote_offset = offset;
+                    self.search_popup.remote_results = hits;
+                    self.search_popup.selected = 0;
+                }
+            }
+            AppEvent::SearchFailed { request_id, error } => {
+                if self.search_popup.remote_request_id == request_id {
+                    self.search_popup.remote_loading = false;
+                    self.search_popup.remote_indexing = false;
+                    self.search_popup.remote_error = Some(error);
+                }
+            }
             AppEvent::MessageCreated(msg) => {
                 let ch_id = msg.channel_id.clone();
-                let list = self.messages_by_channel.entry(ch_id.clone()).or_default();
-                if !list.iter().any(|m| m.id == msg.id) {
-                    list.push(msg);
-                }
-                self.hydrate_channel_messages(&ch_id);
-                if self.active_chat.as_ref().map(ActiveChat::channel_id) == Some(ch_id.as_str()) {
-                    actions.extend(self.queue_media_fetches_for_visible_chat());
-                } else if let Some(dm) = self.dms.iter_mut().find(|d| d.id == ch_id) {
-                    dm.unread = true;
+                let viewing_hist = self
+                    .channel_history
+                    .get(&ch_id)
+                    .is_some_and(|h| h.viewing_historical);
+                if !viewing_hist {
+                    let list = self.messages_by_channel.entry(ch_id.clone()).or_default();
+                    if !list.iter().any(|m| m.id == msg.id) {
+                        list.push(msg);
+                    }
+                    self.hydrate_channel_messages(&ch_id);
+                    if self.active_chat.as_ref().map(ActiveChat::channel_id) == Some(ch_id.as_str())
+                    {
+                        actions.extend(self.queue_media_fetches_for_visible_chat());
+                    } else if let Some(dm) = self.dms.iter_mut().find(|d| d.id == ch_id) {
+                        dm.unread = true;
+                    }
                 }
             }
             AppEvent::MessageUpdated {
@@ -1919,6 +2215,9 @@ impl App {
             if is_shift_char(key, 'L') {
                 return self.leave_voice();
             }
+            if is_shift_char(key, 'J') {
+                return self.jump_to_present();
+            }
             if is_shift_char(key, 'Q') {
                 return vec![
                     AppAction::SaveState(self.snapshot_persisted_state()),
@@ -1947,6 +2246,99 @@ impl App {
         self.search_popup.scope = self.focus;
         self.search_popup.query.clear();
         self.search_popup.selected = 0;
+        self.search_popup.remote_active = false;
+        self.search_popup.remote_loading = false;
+        self.search_popup.remote_indexing = false;
+        self.search_popup.remote_error = None;
+        self.search_popup.remote_results.clear();
+        self.search_popup.remote_total = 0;
+        self.search_popup.remote_offset = 0;
+    }
+
+    fn resolve_author_id(&self, query: &str) -> Option<String> {
+        let low = query.trim_start_matches('@').to_ascii_lowercase();
+        if low.is_empty() {
+            return None;
+        }
+        for c in self.mention_candidates_for_active_chat() {
+            if c.id != "everyone"
+                && c.id != "here"
+                && (c.username.to_ascii_lowercase() == low
+                    || c.display_name.to_ascii_lowercase() == low)
+            {
+                return Some(c.id);
+            }
+        }
+        for c in self.mention_candidates_for_active_chat() {
+            if c.id != "everyone"
+                && c.id != "here"
+                && (c.username.to_ascii_lowercase().contains(&low)
+                    || c.display_name.to_ascii_lowercase().contains(&low))
+            {
+                return Some(c.id);
+            }
+        }
+        for u in self.known_users.values() {
+            if u.username.to_ascii_lowercase().contains(&low)
+                || u.display_name.to_ascii_lowercase().contains(&low)
+            {
+                return Some(u.id.clone());
+            }
+        }
+        None
+    }
+
+    fn trigger_remote_chat_search(&mut self, offset: usize) -> Vec<AppAction> {
+        if self.demo_mode {
+            self.search_popup.remote_error =
+                Some("Offline demo mode searches loaded messages locally".into());
+            return Vec::new();
+        }
+        let Some(active) = &self.active_chat else {
+            return Vec::new();
+        };
+        let parsed = ParsedSearchQuery::parse(&self.search_popup.query);
+        if parsed.is_empty() {
+            self.search_popup.remote_error =
+                Some("Enter text or a filter (e.g. after:2026-01-01, last:7d, from:@user)".into());
+            return Vec::new();
+        }
+        let author_id = parsed
+            .author_query
+            .as_deref()
+            .and_then(|q| self.resolve_author_id(q));
+        let scope = match active {
+            ActiveChat::GuildChannel {
+                guild_id,
+                channel_id,
+                ..
+            } => SearchApiScope::GuildChannel {
+                guild_id: guild_id.clone(),
+                channel_id: channel_id.clone(),
+            },
+            ActiveChat::Dm { channel_id, .. } => SearchApiScope::DmChannel {
+                channel_id: channel_id.clone(),
+            },
+        };
+
+        self.search_popup.remote_request_id = self.search_popup.remote_request_id.wrapping_add(1);
+        let request_id = self.search_popup.remote_request_id;
+        self.search_popup.remote_loading = true;
+        self.search_popup.remote_indexing = false;
+        self.search_popup.remote_error = None;
+        self.search_popup.remote_offset = offset;
+
+        vec![AppAction::SearchHistory {
+            request_id,
+            scope,
+            params: SearchApiParams {
+                content: parsed.content,
+                author_id,
+                min_id: parsed.min_id,
+                max_id: parsed.max_id,
+                offset,
+            },
+        }]
     }
 
     fn handle_search_key(&mut self, key: KeyEvent) -> Vec<AppAction> {
@@ -1966,12 +2358,49 @@ impl App {
                 }
                 Vec::new()
             }
+            KeyCode::Tab if self.search_popup.scope == FocusPane::Chat => {
+                self.trigger_remote_chat_search(0)
+            }
+            KeyCode::PageDown
+                if self.search_popup.scope == FocusPane::Chat
+                    && self.search_popup.remote_active
+                    && !self.search_popup.remote_loading =>
+            {
+                let next_offset = self.search_popup.remote_offset + 25;
+                if next_offset < self.search_popup.remote_total {
+                    self.trigger_remote_chat_search(next_offset)
+                } else {
+                    Vec::new()
+                }
+            }
+            KeyCode::PageUp
+                if self.search_popup.scope == FocusPane::Chat
+                    && self.search_popup.remote_active
+                    && !self.search_popup.remote_loading
+                    && self.search_popup.remote_offset >= 25 =>
+            {
+                let prev_offset = self.search_popup.remote_offset.saturating_sub(25);
+                self.trigger_remote_chat_search(prev_offset)
+            }
             KeyCode::Backspace => {
                 self.search_popup.query.pop();
                 self.search_popup.selected = 0;
+                self.search_popup.remote_active = false;
+                self.search_popup.remote_error = None;
                 Vec::new()
             }
             KeyCode::Enter => {
+                // In Chat scope (live mode): if query has time/author filters or no local hits
+                // and we haven't queried Discord history yet, Enter triggers full remote search!
+                if self.search_popup.scope == FocusPane::Chat
+                    && !self.demo_mode
+                    && !self.search_popup.remote_active
+                {
+                    let parsed = ParsedSearchQuery::parse(&self.search_popup.query);
+                    if parsed.has_filters() || (matches.is_empty() && !parsed.is_empty()) {
+                        return self.trigger_remote_chat_search(0);
+                    }
+                }
                 let chosen = matches
                     .get(self.search_popup.selected)
                     .map(|m| m.target.clone());
@@ -1987,6 +2416,8 @@ impl App {
             {
                 self.search_popup.query.push(c);
                 self.search_popup.selected = 0;
+                self.search_popup.remote_active = false;
+                self.search_popup.remote_error = None;
                 Vec::new()
             }
             _ => Vec::new(),
@@ -2067,7 +2498,20 @@ impl App {
                     self.chat_composing = false;
                     self.status_message = format!("Jumped to message by {author_name}");
                     actions.extend(self.queue_media_fetches_for_visible_chat());
+                    actions.extend(self.maybe_trigger_history_pagination());
                 }
+            }
+            SearchTarget::RemoteChatMessage {
+                channel_id,
+                message_id,
+            } => {
+                self.status_message = "Jumping to historical message...".into();
+                self.focus = FocusPane::Chat;
+                self.chat_composing = false;
+                actions.push(AppAction::JumpToMessage {
+                    channel_id,
+                    message_id,
+                });
             }
             SearchTarget::Member { member_idx } => {
                 self.selected_member = member_idx;
@@ -2604,13 +3048,16 @@ impl App {
                             None => total - 1,
                         };
                         self.selected_chat_msg = Some(next_idx);
-                        self.highlighted_message_id = Some(self.active_messages()[next_idx].id.clone());
+                        self.highlighted_message_id =
+                            Some(self.active_messages()[next_idx].id.clone());
                         let desired_scroll = total.saturating_sub(next_idx + 1);
                         if desired_scroll > self.chat_scroll {
                             self.chat_scroll = desired_scroll;
                         }
                         self.selected_media_idx = 0;
-                        return self.queue_media_fetches_for_visible_chat();
+                        let mut acts = self.queue_media_fetches_for_visible_chat();
+                        acts.extend(self.maybe_trigger_history_pagination());
+                        return acts;
                     }
                     Vec::new()
                 }
@@ -2635,20 +3082,34 @@ impl App {
                             self.chat_scroll = self.chat_scroll.saturating_sub(1);
                         }
                         self.selected_media_idx = 0;
-                        return self.queue_media_fetches_for_visible_chat();
+                        let mut acts = self.queue_media_fetches_for_visible_chat();
+                        acts.extend(self.maybe_trigger_history_pagination());
+                        return acts;
                     }
                     Vec::new()
                 }
                 KeyCode::PageUp => {
-                    self.chat_scroll = (self.chat_scroll + 8).min(total);
+                    self.chat_scroll = (self.chat_scroll + 12).min(total.saturating_sub(1));
                     self.selected_media_idx = 0;
-                    self.queue_media_fetches_for_visible_chat()
+                    let mut acts = self.queue_media_fetches_for_visible_chat();
+                    acts.extend(self.maybe_trigger_history_pagination());
+                    acts
                 }
                 KeyCode::PageDown => {
-                    self.chat_scroll = self.chat_scroll.saturating_sub(8);
+                    self.chat_scroll = self.chat_scroll.saturating_sub(12);
                     self.selected_media_idx = 0;
-                    self.queue_media_fetches_for_visible_chat()
+                    let mut acts = self.queue_media_fetches_for_visible_chat();
+                    acts.extend(self.maybe_trigger_history_pagination());
+                    acts
                 }
+                KeyCode::Home => {
+                    self.chat_scroll = total.saturating_sub(1);
+                    self.selected_chat_msg = (total > 0).then_some(0);
+                    let mut acts = self.queue_media_fetches_for_visible_chat();
+                    acts.extend(self.maybe_trigger_history_pagination());
+                    acts
+                }
+                KeyCode::End => self.jump_to_present(),
                 KeyCode::Char('r') | KeyCode::Char('R') => {
                     self.begin_reply_to_selected();
                     Vec::new()
@@ -2757,6 +3218,7 @@ impl App {
                             author_name,
                             content: display_content,
                             timestamp: chrono::Local::now().format("%H:%M").to_string(),
+                            timestamp_ms: chrono::Local::now().timestamp_millis(),
                             edited: false,
                             reply_to: reply_ref,
                             mentions: Vec::new(),
@@ -3102,5 +3564,169 @@ mod tests {
         assert_eq!(app.active_chat.as_ref().unwrap().channel_id(), "dm_alex");
         assert_eq!(app.input_volume_pct, 70);
         assert_eq!(app.output_volume_pct, 55);
+    }
+
+    #[test]
+    fn prepending_older_history_preserves_selection_dedups_and_hydrates_replies() {
+        let mut app = App::new(test_caps(), true, PersistedState::default());
+        app.demo_mode = false;
+        // Start with 1 message that replies to an older message ("m0") not yet loaded
+        app.messages_by_channel.insert(
+            "c_general".into(),
+            vec![Message {
+                id: "m1".into(),
+                channel_id: "c_general".into(),
+                author_id: "100001".into(),
+                author_name: "Alex".into(),
+                content: "replying to old msg".into(),
+                timestamp: "15:20".into(),
+                timestamp_ms: 2_000,
+                edited: false,
+                reply_to: Some(ReplyReference {
+                    message_id: "m0".into(),
+                    author_name: String::new(),
+                    content_preview: String::new(),
+                }),
+                mentions: Vec::new(),
+                media: Vec::new(),
+            }],
+        );
+        app.selected_chat_msg = Some(0);
+
+        // Scrolling up near top fires a single LoadOlderMessages action
+        let acts1 = app.handle_key(key(KeyCode::PageUp));
+        assert!(acts1.iter().any(|a| matches!(
+            a,
+            AppAction::LoadOlderMessages { before_id, .. } if before_id == "m1"
+        )));
+        // Second scroll while in-flight does NOT duplicate request
+        let acts2 = app.handle_key(key(KeyCode::PageUp));
+        assert!(acts2.is_empty());
+
+        // Receive older page containing m0 + duplicate m1
+        app.handle_event(AppEvent::OlderMessagesLoaded {
+            channel_id: "c_general".into(),
+            messages: vec![
+                Message {
+                    id: "m0".into(),
+                    channel_id: "c_general".into(),
+                    author_id: "100002".into(),
+                    author_name: "Maya".into(),
+                    content: "original ancient message".into(),
+                    timestamp: "2025-12-01 10:00".into(),
+                    timestamp_ms: 1_000,
+                    edited: false,
+                    reply_to: None,
+                    mentions: Vec::new(),
+                    media: Vec::new(),
+                },
+                Message {
+                    id: "m1".into(),
+                    channel_id: "c_general".into(),
+                    author_id: "100001".into(),
+                    author_name: "Alex".into(),
+                    content: "replying to old msg".into(),
+                    timestamp: "15:20".into(),
+                    timestamp_ms: 2_000,
+                    edited: false,
+                    reply_to: None,
+                    mentions: Vec::new(),
+                    media: Vec::new(),
+                },
+            ],
+            reached_beginning: true,
+        });
+
+        let msgs = app.active_messages();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].id, "m0");
+        assert_eq!(msgs[1].id, "m1");
+        // Selection shifted from 0 -> 1 so user stays locked onto m1!
+        assert_eq!(app.selected_chat_msg, Some(1));
+        assert!(app.active_history_state().reached_beginning);
+        // Cross-chunk reply reference was automatically hydrated!
+        let hydrated = msgs[1].reply_to.as_ref().unwrap();
+        assert_eq!(hydrated.author_name, "Maya");
+        assert_eq!(hydrated.content_preview, "original ancient message");
+    }
+
+    #[test]
+    fn time_based_search_triggers_remote_api_and_historical_jump() {
+        let mut app = App::new(test_caps(), true, PersistedState::default());
+        app.demo_mode = false;
+        app.focus = FocusPane::Chat;
+        app.handle_key(shift_key(KeyCode::Char('S')));
+        assert!(app.search_popup.open);
+
+        for c in "deploy after:2026-01-01 from:@alex".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        // Pressing Enter with time/author filter triggers remote Discord SearchHistory!
+        let acts = app.handle_key(key(KeyCode::Enter));
+        let search_action = acts.iter().find_map(|a| match a {
+            AppAction::SearchHistory {
+                request_id, params, ..
+            } => Some((*request_id, params.clone())),
+            _ => None,
+        });
+        let (req_id, params) = search_action.expect("expected SearchHistory action");
+        assert_eq!(params.content.as_deref(), Some("deploy"));
+        assert_eq!(params.author_id.as_deref(), Some("100001"));
+        assert!(params.min_id.is_some());
+
+        // Receive remote search hit
+        app.handle_event(AppEvent::SearchResultsLoaded {
+            request_id: req_id,
+            total_results: 1,
+            offset: 0,
+            hits: vec![Message {
+                id: "999000111".into(),
+                channel_id: "c_general".into(),
+                author_id: "100001".into(),
+                author_name: "Alex".into(),
+                content: "deploy complete!".into(),
+                timestamp: "2026-02-14 09:30".into(),
+                timestamp_ms: 1_771_000_000_000,
+                edited: false,
+                reply_to: None,
+                mentions: Vec::new(),
+                media: Vec::new(),
+            }],
+        });
+        assert!(app.search_popup.remote_active);
+
+        // Press Enter on result -> emits JumpToMessage
+        let jump_acts = app.handle_key(key(KeyCode::Enter));
+        assert!(!app.search_popup.open);
+        assert!(jump_acts.iter().any(|a| matches!(
+            a,
+            AppAction::JumpToMessage { message_id, .. } if message_id == "999000111"
+        )));
+
+        // Load historical context -> enters viewing_historical mode, End snaps back to live
+        app.handle_event(AppEvent::HistoricalJumpLoaded {
+            channel_id: "c_general".into(),
+            target_message_id: "999000111".into(),
+            messages: vec![Message {
+                id: "999000111".into(),
+                channel_id: "c_general".into(),
+                author_id: "100001".into(),
+                author_name: "Alex".into(),
+                content: "deploy complete!".into(),
+                timestamp: "2026-02-14 09:30".into(),
+                timestamp_ms: 1_771_000_000_000,
+                edited: false,
+                reply_to: None,
+                mentions: Vec::new(),
+                media: Vec::new(),
+            }],
+        });
+        assert!(app.active_history_state().viewing_historical);
+
+        let present_acts = app.handle_key(key(KeyCode::End));
+        assert!(!app.active_history_state().viewing_historical);
+        assert!(present_acts
+            .iter()
+            .any(|a| matches!(a, AppAction::LoadMessages { .. })));
     }
 }

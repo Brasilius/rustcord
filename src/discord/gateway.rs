@@ -11,9 +11,10 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{debug, info, warn};
 
+use crate::discord::search::format_discord_timestamp_full;
 use crate::discord::{
-    DISCORD_GATEWAY_URL, DISCORD_USER_AGENT, extract_media_attachments, format_discord_timestamp,
-    format_incoming_mentions, format_reply_preview, sanitize_text_message,
+    DISCORD_GATEWAY_URL, DISCORD_USER_AGENT, extract_media_attachments, format_incoming_mentions,
+    format_reply_preview, sanitize_text_message,
 };
 use crate::model::{
     AppEvent, Channel, ChannelKind, DmChannel, Guild, Member, MentionUser, Message, OnlineStatus,
@@ -609,11 +610,11 @@ fn parse_message(d: &Value) -> Option<Message> {
         }
     })?;
     let content = format_incoming_mentions(&raw_cleaned, &mentions, None);
-    let timestamp = d
+    let (timestamp, timestamp_ms) = d
         .get("timestamp")
         .and_then(Value::as_str)
-        .map(format_discord_timestamp)
-        .unwrap_or_else(|| "--:--".to_string());
+        .map(format_discord_timestamp_full)
+        .unwrap_or_else(|| ("--:--".to_string(), 0));
     let edited = d
         .get("edited_timestamp")
         .map(|v| !v.is_null())
@@ -673,6 +674,7 @@ fn parse_message(d: &Value) -> Option<Message> {
         author_name,
         content,
         timestamp,
+        timestamp_ms,
         edited,
         reply_to,
         mentions,

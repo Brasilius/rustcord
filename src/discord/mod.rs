@@ -2,6 +2,7 @@ pub mod captcha;
 pub mod gateway;
 pub mod remote_auth;
 pub mod rest;
+pub mod search;
 
 use std::fs;
 use std::path::PathBuf;
@@ -298,12 +299,6 @@ pub fn format_reply_preview(raw: &str, attachment_count: usize, max_chars: usize
     } else {
         base
     }
-}
-
-pub fn format_discord_timestamp(iso: &str) -> String {
-    chrono::DateTime::parse_from_rfc3339(iso)
-        .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
-        .unwrap_or_else(|_| "--:--".to_string())
 }
 
 #[cfg(test)]

@@ -150,6 +150,8 @@ pub struct Message {
     pub author_name: String,
     pub content: String,
     pub timestamp: String,
+    #[serde(default)]
+    pub timestamp_ms: i64,
     pub edited: bool,
     pub reply_to: Option<ReplyReference>,
     #[serde(default)]
@@ -312,6 +314,35 @@ pub enum AppEvent {
     MessagesLoaded {
         channel_id: String,
         messages: Vec<Message>,
+        reached_beginning: bool,
+    },
+    OlderMessagesLoaded {
+        channel_id: String,
+        messages: Vec<Message>,
+        reached_beginning: bool,
+    },
+    NewerMessagesLoaded {
+        channel_id: String,
+        messages: Vec<Message>,
+        reached_end: bool,
+    },
+    HistoricalJumpLoaded {
+        channel_id: String,
+        target_message_id: String,
+        messages: Vec<Message>,
+    },
+    SearchResultsLoaded {
+        request_id: u64,
+        total_results: usize,
+        offset: usize,
+        hits: Vec<Message>,
+    },
+    SearchIndexing {
+        request_id: u64,
+    },
+    SearchFailed {
+        request_id: u64,
+        error: String,
     },
     MessageCreated(Message),
     MessageUpdated {

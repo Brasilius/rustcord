@@ -527,6 +527,8 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> (Vec<MediaGraphics
     } else {
         Vec::new()
     };
+    let hist = app.active_history_state();
+    let has_historical_bar = hist.viewing_historical;
     let has_mention_bar = !mention_suggestions.is_empty();
     let has_reply_bar = app.replying_to.is_some();
     let media_height = if !preview_items.is_empty() && inner.height >= 14 {
@@ -538,7 +540,7 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> (Vec<MediaGraphics
     let [
         messages_area,
         media_area,
-        audio_bar_area,
+        historical_bar_area,
         reply_bar_area,
         mention_bar_area,
         input_area,
@@ -547,19 +549,28 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> (Vec<MediaGraphics
         .constraints([
             Constraint::Min(1),
             Constraint::Length(media_height),
-            Constraint::Length(1),
+            Constraint::Length(u16::from(has_historical_bar)),
             Constraint::Length(u16::from(has_reply_bar)),
             Constraint::Length(u16::from(has_mention_bar)),
             Constraint::Length(3),
         ])
         .areas(inner);
 
-    // 1. Messages (with full visible reply snippets + @mention highlighting)
+    // 1. Windowed Message Rendering (stays 60fps even with thousands of loaded history messages!)
     let msgs = app.active_messages();
+    let visible_h = messages_area.height as usize;
     let me_mention_tag = app
         .current_user
         .as_ref()
         .map(|u| format!("@{}", u.display_name()).to_ascii_lowercase());
+
+    let window_span = (visible_h * 4).max(80);
+    let anchor_end = msgs.len().saturating_sub(app.chat_scroll).clamp(0, msgs.len());
+    let render_end = (anchor_end + visible_h + 12).min(msgs.len());
+    let render_start = render_end.saturating_sub(window_span);
+    let bottom_clipped = msgs.len().saturating_sub(render_end);
+    let local_scroll_from_bottom = app.chat_scroll.saturating_sub(bottom_clipped);
+
     let mut lines: Vec<Line> = Vec::new();
     if msgs.is_empty() {
         lines.push(Line::styled(
@@ -567,11 +578,29 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> (Vec<MediaGraphics
             Style::default().fg(Theme::TEXT_DIM),
         ));
     } else {
-        for (idx, m) in msgs.iter().enumerate() {
+        // History status header at the very top of loaded messages
+        if render_start == 0 {
+            let banner = if hist.loading_older {
+                "  ↑ Loading older messages..."
+            } else if hist.reached_beginning {
+                "  ─── Beginning of channel history ───"
+            } else {
+                "  ↑ Scroll up (↑ / PgUp) to load older history"
+            };
+            lines.push(Line::styled(
+                banner,
+                Style::default().fg(if hist.loading_older {
+                    Theme::IDLE
+                } else {
+                    Theme::TEXT_DIM
+                }),
+            ));
+        }
+
+        for (idx, m) in msgs.iter().enumerate().skip(render_start).take(render_end - render_start) {
             let is_selected = app.selected_chat_msg == Some(idx);
             let is_hl = is_selected || app.highlighted_message_id.as_deref() == Some(m.id.as_str());
 
-            // Full visible reply quote line showing BOTH author AND actual referenced message text!
             if let Some(reply) = &m.reply_to {
                 let max_preview = messages_area.width.saturating_sub(22).max(12) as usize;
                 let snippet = if reply.content_preview.chars().count() > max_preview {
@@ -620,6 +649,9 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> (Vec<MediaGraphics
             };
 
             let prefix_marker = if is_selected { "▸ " } else { "" };
+            let mut content_lines = m.content.split('\n');
+            let first_line = content_lines.next().unwrap_or("");
+
             let mut spans = vec![
                 Span::styled(prefix_marker, Style::default().fg(Theme::ONLINE)),
                 Span::styled(
@@ -633,38 +665,79 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> (Vec<MediaGraphics
                         .add_modifier(Modifier::BOLD),
                 ),
             ];
-            spans.extend(style_content_with_mentions(&m.content, content_style));
+            spans.extend(style_content_with_mentions(first_line, content_style));
 
-            if !m.media.is_empty() {
-                let tag = if app.media_enabled {
-                    format!(
-                        " [{}]",
-                        m.media
-                            .iter()
-                            .map(|a| a.filename.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                } else {
-                    format!(" [{} media hidden · Shift+P]", m.media.len())
-                };
-                spans.push(Span::styled(tag, Style::default().fg(Theme::IDLE)));
+            let extra_lines: Vec<&str> = content_lines.collect();
+            if extra_lines.is_empty() {
+                if !m.media.is_empty() {
+                    let tag = if app.media_enabled {
+                        format!(
+                            " [{}]",
+                            m.media
+                                .iter()
+                                .map(|a| a.filename.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    } else {
+                        format!(" [{} media hidden · Shift+P]", m.media.len())
+                    };
+                    spans.push(Span::styled(tag, Style::default().fg(Theme::IDLE)));
+                }
+                if m.edited {
+                    spans.push(Span::styled(" (edited)", Style::default().fg(Theme::TEXT_DIM)));
+                }
+                lines.push(Line::from(spans));
+            } else {
+                lines.push(Line::from(spans));
+                let last_extra = extra_lines.len() - 1;
+                for (ei, extra) in extra_lines.into_iter().enumerate() {
+                    let mut cont_spans = vec![Span::raw("  ")];
+                    cont_spans.extend(style_content_with_mentions(extra, content_style));
+                    if ei == last_extra {
+                        if !m.media.is_empty() {
+                            let tag = if app.media_enabled {
+                                format!(
+                                    " [{}]",
+                                    m.media
+                                        .iter()
+                                        .map(|a| a.filename.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )
+                            } else {
+                                format!(" [{} media hidden · Shift+P]", m.media.len())
+                            };
+                            cont_spans.push(Span::styled(tag, Style::default().fg(Theme::IDLE)));
+                        }
+                        if m.edited {
+                            cont_spans.push(Span::styled(
+                                " (edited)",
+                                Style::default().fg(Theme::TEXT_DIM),
+                            ));
+                        }
+                    }
+                    lines.push(Line::from(cont_spans));
+                }
             }
-            if m.edited {
-                spans.push(Span::styled(" (edited)", Style::default().fg(Theme::TEXT_DIM)));
-            }
-            lines.push(Line::from(spans));
+        }
+
+        if hist.loading_newer && render_end == msgs.len() {
+            lines.push(Line::styled(
+                "  ↓ Loading newer messages...",
+                Style::default().fg(Theme::IDLE),
+            ));
         }
     }
 
-    let visible_h = messages_area.height as usize;
-    let total_lines = estimate_wrapped_lines(&lines, messages_area.width.max(1) as usize);
-    let max_scroll = total_lines.saturating_sub(visible_h);
-    let scroll_from_top = max_scroll.saturating_sub(app.chat_scroll);
-
-    let messages_widget = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((scroll_from_top as u16, 0));
+    // Wrap styled lines explicitly to `messages_area.width` so row count is 100% exact
+    // and the newest message ALWAYS levels cleanly above the composer with zero clipping!
+    let wrapped = wrap_lines_exact(lines, messages_area.width.max(1) as usize);
+    let total_rows = wrapped.len();
+    let end_row = total_rows.saturating_sub(local_scroll_from_bottom);
+    let start_row = end_row.saturating_sub(visible_h);
+    let visible_slice: Vec<Line> = wrapped[start_row..end_row].to_vec();
+    let messages_widget = Paragraph::new(visible_slice);
     frame.render_widget(messages_widget, messages_area);
 
     // 2. Multi-image Inline Media Strip (shows ALL visible images/GIFs side-by-side + cycling!)
@@ -779,10 +852,31 @@ fn draw_chat_box(frame: &mut Frame, app: &App, area: Rect) -> (Vec<MediaGraphics
         }
     }
 
-    // 3. In-Chat Audio Health Indicator
-    draw_chat_audio_indicator(frame, app, audio_bar_area);
+    // 2.5 Historical time-travel notice banner
+    if has_historical_bar {
+        let anchor = hist
+            .historical_anchor_label
+            .as_deref()
+            .unwrap_or("past");
+        let h_line = Line::from(vec![
+            Span::styled(
+                format!(" ⏱ Viewing history ({anchor}) "),
+                Style::default()
+                    .fg(Theme::IDLE)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "· ↑/↓ browse time · End / Shift+J: Jump to Present",
+                Style::default().fg(Theme::TEXT_MUTED),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(h_line).style(Style::default().bg(Color::Rgb(46, 40, 26))),
+            historical_bar_area,
+        );
+    }
 
-    // 4. Reply banner when composing a reply
+    // 3. Reply banner when composing a reply
     if let Some(reply) = &app.replying_to {
         let reply_line = Line::from(vec![
             Span::styled(
@@ -919,33 +1013,35 @@ fn style_content_with_mentions<'a>(content: &'a str, base: Style) -> Vec<Span<'a
     spans
 }
 
-fn draw_chat_audio_indicator(frame: &mut Frame, app: &App, area: Rect) {
-    let line = match &app.voice_state {
-        VoiceConnectionState::Disconnected => Line::from(vec![
-            Span::styled(" 🔇 Audio: ", Style::default().fg(Theme::TEXT_DIM)),
-            Span::styled("Not in VC ", Style::default().fg(Theme::TEXT_DIM)),
-            Span::styled(
-                format!(
-                    "(In:{}% Out:{}% · Shift+O:Levels)",
-                    app.input_volume_pct, app.output_volume_pct
-                ),
+fn draw_members_audio_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let lines = match &app.voice_state {
+        VoiceConnectionState::Disconnected => vec![
+            Line::styled("🔇 Audio: Not in VC", Style::default().fg(Theme::TEXT_DIM)),
+            Line::styled(
+                format!("In:{}% Out:{}% (S+O)", app.input_volume_pct, app.output_volume_pct),
                 Style::default().fg(Theme::TEXT_DIM),
             ),
-        ]),
-        VoiceConnectionState::Connecting { channel_name, .. } => Line::from(vec![
-            Span::styled(" 🔊 Audio: ", Style::default().fg(Theme::IDLE)),
-            Span::styled(
-                format!("Connecting to {channel_name}..."),
+        ],
+        VoiceConnectionState::Connecting { channel_name, .. } => vec![
+            Line::styled(
+                format!("🔊 Joining {channel_name}..."),
                 Style::default().fg(Theme::IDLE),
             ),
-        ]),
+            Line::styled(
+                format!("In:{}% Out:{}% (S+O)", app.input_volume_pct, app.output_volume_pct),
+                Style::default().fg(Theme::TEXT_DIM),
+            ),
+        ],
         VoiceConnectionState::Connected {
-            muted, deafened, ..
+            channel_name,
+            muted,
+            deafened,
+            ..
         } => {
-            let tx_meter = render_level_bar(app.local_audio_level, 6);
-            let rx_meter = render_level_bar(app.remote_audio_level, 6);
+            let tx_meter = render_level_bar(app.local_audio_level, 5);
+            let rx_meter = render_level_bar(app.remote_audio_level, 5);
             let (tx_tag, tx_color) = if *muted || app.input_volume_pct == 0 {
-                ("MUTED", Theme::DND)
+                ("MUTE", Theme::DND)
             } else if app.local_speaking || app.local_audio_level > 0.08 {
                 ("LIVE", Theme::SPEAKING)
             } else {
@@ -953,55 +1049,62 @@ fn draw_chat_audio_indicator(frame: &mut Frame, app: &App, area: Rect) {
             };
 
             let me_id = app.current_user.as_ref().map(|u| u.id.as_str());
-            let active_speakers: Vec<&str> = app
+            let active_speaker = app
                 .active_vc_participants()
                 .iter()
-                .filter(|p| p.speaking && Some(p.user_id.as_str()) != me_id)
-                .map(|p| p.display_name.as_str())
-                .collect();
+                .find(|p| p.speaking && Some(p.user_id.as_str()) != me_id)
+                .map(|p| p.display_name.as_str());
 
             let (rx_tag, rx_color) = if *deafened || app.output_volume_pct == 0 {
                 ("DEAF".to_string(), Theme::DND)
-            } else if !active_speakers.is_empty() {
-                (active_speakers.join(", "), Theme::SPEAKING)
+            } else if let Some(name) = active_speaker {
+                (name.to_string(), Theme::SPEAKING)
             } else if app.remote_audio_level > 0.05 {
-                ("ACTIVE".to_string(), Theme::SPEAKING)
+                ("ACT".to_string(), Theme::SPEAKING)
             } else {
                 ("OK".to_string(), Theme::ONLINE)
             };
 
-            Line::from(vec![
-                Span::styled(
-                    " TX ",
+            let mute_str = if *muted { "Muted" } else { "Mic" };
+            let deaf_str = if *deafened { "Deaf" } else { "Spk" };
+
+            vec![
+                Line::styled(
+                    format!("● {channel_name}"),
                     Style::default()
-                        .fg(Theme::TEXT_MUTED)
+                        .fg(Theme::ONLINE)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!("[{tx_meter}]"), Style::default().fg(tx_color)),
-                Span::styled(format!(" {tx_tag}"), Style::default().fg(tx_color)),
-                Span::styled(
-                    "  │  RX ",
-                    Style::default()
-                        .fg(Theme::TEXT_MUTED)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("[{rx_meter}]"), Style::default().fg(rx_color)),
-                Span::styled(format!(" {rx_tag}"), Style::default().fg(rx_color)),
-                Span::styled(
-                    format!(
-                        "  │  In:{}% Out:{}%",
-                        app.input_volume_pct, app.output_volume_pct
-                    ),
+                Line::from(vec![
+                    Span::styled("TX ", Style::default().fg(Theme::TEXT_MUTED)),
+                    Span::styled(format!("[{tx_meter}] "), Style::default().fg(tx_color)),
+                    Span::styled(tx_tag, Style::default().fg(tx_color)),
+                ]),
+                Line::from(vec![
+                    Span::styled("RX ", Style::default().fg(Theme::TEXT_MUTED)),
+                    Span::styled(format!("[{rx_meter}] "), Style::default().fg(rx_color)),
+                    Span::styled(rx_tag, Style::default().fg(rx_color)),
+                ]),
+                Line::styled(
+                    format!("In:{}% Out:{}% (S+O)", app.input_volume_pct, app.output_volume_pct),
                     Style::default().fg(Theme::TEXT_DIM),
                 ),
-            ])
+                Line::from(vec![
+                    Span::styled(format!("^M:{mute_str} "), Style::default().fg(Theme::TEXT_MUTED)),
+                    Span::styled(format!("^D:{deaf_str} "), Style::default().fg(Theme::TEXT_MUTED)),
+                    Span::styled("^L:Exit", Style::default().fg(Theme::DND)),
+                ]),
+            ]
         }
     };
 
-    frame.render_widget(
-        Paragraph::new(line).style(Style::default().bg(Color::Rgb(24, 26, 33))),
-        area,
+    let p = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(Theme::BORDER_IDLE))
+            .style(Style::default().bg(Color::Rgb(24, 26, 33))),
     );
+    frame.render_widget(p, area);
 }
 
 fn draw_members_box(frame: &mut Frame, app: &App, area: Rect) {
@@ -1035,10 +1138,18 @@ fn draw_members_box(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let (list_area, vc_footer_area) = if in_vc && inner.height >= 6 {
+    // Audio banner + VC controls live in the far-right Members box footer so they NEVER
+    // occupy or cover the main center Chat window!
+    let footer_height = match &app.voice_state {
+        VoiceConnectionState::Connected { .. } if inner.height >= 9 => 6u16,
+        _ if inner.height >= 6 => 3u16,
+        _ => 0u16,
+    };
+
+    let (list_area, audio_footer_area) = if footer_height > 0 {
         let [top, bot] = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(2), Constraint::Length(3)])
+            .constraints([Constraint::Min(2), Constraint::Length(footer_height)])
             .areas(inner);
         (top, Some(bot))
     } else {
@@ -1125,49 +1236,15 @@ fn draw_members_box(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_stateful_widget(list, list_area, &mut state);
     }
 
-    if let Some(footer) = vc_footer_area {
-        let (state_label, mute_str, deaf_str) = match &app.voice_state {
-            VoiceConnectionState::Connecting { channel_name, .. } => {
-                (format!("Joining {channel_name}..."), "Mic", "Spk")
-            }
-            VoiceConnectionState::Connected {
-                channel_name,
-                muted,
-                deafened,
-                ..
-            } => (
-                format!("● {channel_name}"),
-                if *muted { "Muted" } else { "Live" },
-                if *deafened { "Deaf" } else { "Audio" },
-            ),
-            VoiceConnectionState::Disconnected => (String::new(), "", ""),
-        };
-
-        let footer_lines = vec![
-            Line::styled(
-                state_label,
-                Style::default()
-                    .fg(Theme::ONLINE)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Line::from(vec![
-                Span::styled(format!("^M:{mute_str} "), Style::default().fg(Theme::TEXT_MUTED)),
-                Span::styled(format!("^D:{deaf_str} "), Style::default().fg(Theme::TEXT_MUTED)),
-                Span::styled("^L:Exit", Style::default().fg(Theme::DND)),
-            ]),
-        ];
-        let p = Paragraph::new(footer_lines).block(
-            Block::default()
-                .borders(Borders::TOP)
-                .border_style(Style::default().fg(Theme::BORDER_IDLE)),
-        );
-        frame.render_widget(p, footer);
+    if let Some(footer) = audio_footer_area {
+        draw_members_audio_footer(frame, app, footer);
     }
 }
 
 fn draw_search_popup(frame: &mut Frame, app: &App, area: Rect) {
-    let modal_w = area.width.saturating_sub(6).min(64).max(34);
-    let modal_h = area.height.saturating_sub(4).min(18).max(9);
+    let is_chat = app.search_popup.scope == FocusPane::Chat;
+    let modal_w = area.width.saturating_sub(6).min(78).max(38);
+    let modal_h = area.height.saturating_sub(4).min(22).max(11);
     let rect = centered_rect_exact(area, modal_w, modal_h);
 
     frame.render_widget(Clear, rect);
@@ -1182,17 +1259,23 @@ fn draw_search_popup(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
-    let [query_area, results_area, help_area] = Layout::default()
+    let [query_area, hint_area, results_area, help_area] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
+            Constraint::Length(u16::from(is_chat)),
             Constraint::Min(2),
             Constraint::Length(1),
         ])
         .areas(inner);
 
+    let placeholder = if is_chat {
+        "Search text, after:YYYY-MM-DD, before:YYYY-MM-DD, during:YYYY-MM-DD, last:7d, from:@user"
+    } else {
+        "Type to filter..."
+    };
     let query_widget = Paragraph::new(if app.search_popup.query.is_empty() {
-        Line::styled("Type to filter...", Style::default().fg(Theme::TEXT_DIM))
+        Line::styled(placeholder, Style::default().fg(Theme::TEXT_DIM))
     } else {
         Line::styled(app.search_popup.query.as_str(), Style::default().fg(Theme::TEXT))
     })
@@ -1208,10 +1291,51 @@ fn draw_search_popup(frame: &mut Frame, app: &App, area: Rect) {
         .min(query_area.x + query_area.width.saturating_sub(2));
     frame.set_cursor_position((cursor_x, query_area.y + 1));
 
+    if is_chat {
+        let status_line = if app.search_popup.remote_indexing {
+            Line::styled(
+                " ⏳ Discord is indexing channel history — retrying automatically...",
+                Style::default().fg(Theme::IDLE),
+            )
+        } else if app.search_popup.remote_loading {
+            Line::styled(
+                " ⏳ Searching full Discord history...",
+                Style::default().fg(Theme::ACCENT),
+            )
+        } else if let Some(ref err) = app.search_popup.remote_error {
+            Line::styled(format!(" ! {err}"), Style::default().fg(Theme::DND))
+        } else if app.search_popup.remote_active {
+            let start = if app.search_popup.remote_total == 0 {
+                0
+            } else {
+                app.search_popup.remote_offset + 1
+            };
+            let end = (app.search_popup.remote_offset + app.search_popup.remote_results.len())
+                .min(app.search_popup.remote_total);
+            Line::styled(
+                format!(
+                    " Discord History: {start}-{end} of {} results (PgUp/PgDn: page · Enter: jump in time)",
+                    app.search_popup.remote_total
+                ),
+                Style::default().fg(Theme::ONLINE),
+            )
+        } else {
+            Line::styled(
+                " Local matches · Press Tab (or Enter w/ date filter) to search full Discord history",
+                Style::default().fg(Theme::TEXT_DIM),
+            )
+        };
+        frame.render_widget(Paragraph::new(status_line), hint_area);
+    }
+
     let matches = app.search_matches();
     let items: Vec<ListItem> = if matches.is_empty() {
         vec![ListItem::new(Span::styled(
-            "No matching items",
+            if is_chat && !app.search_popup.remote_active && !app.demo_mode {
+                "No local matches — press Tab or Enter to search full Discord history"
+            } else {
+                "No matching items"
+            },
             Style::default().fg(Theme::TEXT_DIM),
         ))]
     } else {
@@ -1237,15 +1361,30 @@ fn draw_search_popup(frame: &mut Frame, app: &App, area: Rect) {
     let list = List::new(items).highlight_style(Theme::list_highlight(true));
     frame.render_stateful_widget(list, results_area, &mut state);
 
-    let help = Paragraph::new(Line::from(vec![
-        Span::styled("↑/↓", Style::default().fg(Theme::ACCENT)),
-        Span::styled(" Select  ", Style::default().fg(Theme::TEXT_DIM)),
-        Span::styled("Enter", Style::default().fg(Theme::ONLINE)),
-        Span::styled(" Jump  ", Style::default().fg(Theme::TEXT_DIM)),
-        Span::styled("Esc", Style::default().fg(Theme::DND)),
-        Span::styled(" Close", Style::default().fg(Theme::TEXT_DIM)),
-    ]))
-    .alignment(Alignment::Center);
+    let help_spans = if is_chat {
+        vec![
+            Span::styled("Tab", Style::default().fg(Theme::IDLE)),
+            Span::styled(" Search All Time  ", Style::default().fg(Theme::TEXT_DIM)),
+            Span::styled("↑/↓", Style::default().fg(Theme::ACCENT)),
+            Span::styled(" Select  ", Style::default().fg(Theme::TEXT_DIM)),
+            Span::styled("Enter", Style::default().fg(Theme::ONLINE)),
+            Span::styled(" Jump  ", Style::default().fg(Theme::TEXT_DIM)),
+            Span::styled("PgUp/Dn", Style::default().fg(Theme::ACCENT)),
+            Span::styled(" Page  ", Style::default().fg(Theme::TEXT_DIM)),
+            Span::styled("Esc", Style::default().fg(Theme::DND)),
+            Span::styled(" Close", Style::default().fg(Theme::TEXT_DIM)),
+        ]
+    } else {
+        vec![
+            Span::styled("↑/↓", Style::default().fg(Theme::ACCENT)),
+            Span::styled(" Select  ", Style::default().fg(Theme::TEXT_DIM)),
+            Span::styled("Enter", Style::default().fg(Theme::ONLINE)),
+            Span::styled(" Jump  ", Style::default().fg(Theme::TEXT_DIM)),
+            Span::styled("Esc", Style::default().fg(Theme::DND)),
+            Span::styled(" Close", Style::default().fg(Theme::TEXT_DIM)),
+        ]
+    };
+    let help = Paragraph::new(Line::from(help_spans)).alignment(Alignment::Center);
     frame.render_widget(help, help_area);
 }
 
@@ -1472,15 +1611,90 @@ fn centered_rect_exact(area: Rect, width: u16, height: u16) -> Rect {
     Rect::new(x, y, w, h)
 }
 
-fn estimate_wrapped_lines(lines: &[Line], width: usize) -> usize {
-    let w = width.max(1);
-    lines
-        .iter()
-        .map(|l| {
-            let len = l.width();
-            len.max(1).div_ceil(w)
-        })
-        .sum()
+/// Word-wraps styled Ratatui lines to an exact column width so every line in the
+/// returned `Vec<Line>` occupies strictly 1 terminal row (exact bottom-pinning!).
+fn wrap_lines_exact(lines: Vec<Line<'_>>, max_width: usize) -> Vec<Line<'static>> {
+    let w = max_width.max(1);
+    let mut out: Vec<Line<'static>> = Vec::with_capacity(lines.len());
+
+    for line in lines {
+        if line.spans.is_empty() {
+            out.push(Line::raw(""));
+            continue;
+        }
+
+        let mut cur_spans: Vec<Span<'static>> = Vec::new();
+        let mut cur_w: usize = 0;
+
+        for span in line.spans {
+            let style = span.style;
+            let text = span.content.as_ref();
+            if text.is_empty() {
+                continue;
+            }
+
+            // Split into alternating whitespace / non-whitespace chunks to wrap on word boundaries.
+            let mut idx = 0;
+            let bytes = text.as_bytes();
+            while idx < text.len() {
+                let is_ws = text[idx..].chars().next().is_some_and(char::is_whitespace);
+                let start = idx;
+                while idx < text.len() {
+                    let ch = text[idx..].chars().next().unwrap();
+                    if ch.is_whitespace() != is_ws {
+                        break;
+                    }
+                    idx += ch.len_utf8();
+                }
+                let _ = bytes;
+                let chunk = &text[start..idx];
+                let chunk_w = Span::raw(chunk).width();
+
+                if cur_w + chunk_w <= w {
+                    cur_spans.push(Span::styled(chunk.to_string(), style));
+                    cur_w += chunk_w;
+                } else if !is_ws && chunk_w <= w {
+                    // Wrap whole word onto the next row
+                    if !cur_spans.is_empty() {
+                        out.push(Line::from(std::mem::take(&mut cur_spans)));
+                    }
+                    cur_spans.push(Span::styled(chunk.to_string(), style));
+                    cur_w = chunk_w;
+                } else if is_ws {
+                    // Drop trailing spaces at wrap edge, start fresh line
+                    if !cur_spans.is_empty() {
+                        out.push(Line::from(std::mem::take(&mut cur_spans)));
+                        cur_w = 0;
+                    }
+                } else {
+                    // Single token wider than `w` (e.g. long URL): wrap character-by-character
+                    let mut buf = String::new();
+                    for ch in chunk.chars() {
+                        let ch_str = ch.to_string();
+                        let cw = Span::raw(ch_str.as_str()).width();
+                        if cur_w + cw > w && (cur_w > 0 || !buf.is_empty()) {
+                            if !buf.is_empty() {
+                                cur_spans.push(Span::styled(std::mem::take(&mut buf), style));
+                            }
+                            out.push(Line::from(std::mem::take(&mut cur_spans)));
+                            cur_w = 0;
+                        }
+                        buf.push(ch);
+                        cur_w += cw;
+                    }
+                    if !buf.is_empty() {
+                        cur_spans.push(Span::styled(buf, style));
+                    }
+                }
+            }
+        }
+
+        if !cur_spans.is_empty() || out.is_empty() {
+            out.push(Line::from(cur_spans));
+        }
+    }
+
+    out
 }
 
 #[cfg(test)]
@@ -1604,5 +1818,78 @@ mod tests {
         assert!(out.media.is_empty());
         let s4 = buffer_text(&terminal);
         assert!(s4.contains("Search Chat (Shift+S)"));
+    }
+
+    #[test]
+    fn newest_wrapped_multiline_messages_stay_visible_and_audio_banner_lives_in_members_box() {
+        let mut app = App::new(caps(true), true, PersistedState::default());
+        app.join_voice_channel("g_rust".into(), "vc_lounge".into(), "Voice Lounge".into());
+
+        // Push many long wrapped messages + a final multi-line message with a unique bottom sentinel
+        let list = app.messages_by_channel.get_mut("c_general").unwrap();
+        for i in 0..25 {
+            list.push(crate::model::Message {
+                id: format!("spam_{i}"),
+                channel_id: "c_general".into(),
+                author_id: "100001".into(),
+                author_name: "Alex".into(),
+                content: format!(
+                    "Long wrapped conversation message number {i} with several words that force word-boundary line wrapping across rows"
+                ),
+                timestamp: "15:30".into(),
+                timestamp_ms: 1_700_000_000_000 + i * 1000,
+                edited: false,
+                reply_to: None,
+                mentions: Vec::new(),
+                media: Vec::new(),
+            });
+        }
+        list.push(crate::model::Message {
+            id: "newest_msg".into(),
+            channel_id: "c_general".into(),
+            author_id: "100002".into(),
+            author_name: "Maya".into(),
+            content: "First line of newest message\nFINAL_SENTINEL_MUST_BE_VISIBLE".into(),
+            timestamp: "15:45".into(),
+            timestamp_ms: 1_700_000_999_000,
+            edited: false,
+            reply_to: None,
+            mentions: Vec::new(),
+            media: Vec::new(),
+        });
+
+        let backend = TestBackend::new(110, 26);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                let _ = draw(f, &app);
+            })
+            .unwrap();
+
+        let layout = BentoLayout::compute(Rect::new(0, 0, 110, 26), app.focus);
+        let buf = terminal.backend().buffer();
+
+        // Extract text strictly inside the center Chat rect vs far-right Members rect
+        let rect_text = |r: Rect| -> String {
+            let mut s = String::new();
+            for y in r.y..r.y + r.height {
+                for x in r.x..r.x + r.width {
+                    s.push_str(buf[(x, y)].symbol());
+                }
+                s.push('\n');
+            }
+            s
+        };
+
+        let chat_text = rect_text(layout.chat);
+        let members_text = rect_text(layout.members.unwrap());
+
+        // 1. The bottom line of the newest multi-line message MUST be visible in Chat!
+        assert!(chat_text.contains("FINAL_SENTINEL_MUST_BE_VISIBLE"));
+        // 2. Audio TX/RX and volume banner MUST be in the far-right Members box, NOT Chat!
+        assert!(!chat_text.contains("In:100% Out:100%"));
+        assert!(members_text.contains("TX "));
+        assert!(members_text.contains("RX "));
+        assert!(members_text.contains("In:100% Out:100%"));
     }
 }

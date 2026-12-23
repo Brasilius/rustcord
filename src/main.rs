@@ -22,7 +22,7 @@ use tracing::{info, warn};
 use crate::app::{App, AppAction};
 use crate::discord::gateway::{GatewayCommand, run_gateway};
 use crate::discord::remote_auth::run_qr_login;
-use crate::discord::rest::DiscordRest;
+use crate::discord::rest::{DiscordRest, MessagePageQuery};
 use crate::discord::{clear_saved_token, config_dir, load_saved_token, save_token};
 use crate::media::fetch_and_decode_media;
 use crate::model::{AppEvent, AuthState};
@@ -379,17 +379,163 @@ fn execute_actions(
                 if let Some(client) = rest_client.clone() {
                     let tx = event_tx.clone();
                     tokio::spawn(async move {
-                        match client.fetch_messages(&channel_id, 50).await {
-                            Ok(messages) => {
+                        match client
+                            .fetch_messages_page(&channel_id, MessagePageQuery::Latest { limit: 100 })
+                            .await
+                        {
+                            Ok(page) => {
                                 let _ = tx.send(AppEvent::MessagesLoaded {
                                     channel_id,
-                                    messages,
+                                    messages: page.messages,
+                                    reached_beginning: page.reached_beginning,
                                 });
                             }
                             Err(err) => {
                                 let _ = tx.send(AppEvent::ErrorNotice(format!(
                                     "Could not load messages: {err}"
                                 )));
+                            }
+                        }
+                    });
+                }
+            }
+            AppAction::LoadOlderMessages {
+                channel_id,
+                before_id,
+            } => {
+                if let Some(client) = rest_client.clone() {
+                    let tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        match client
+                            .fetch_messages_page(
+                                &channel_id,
+                                MessagePageQuery::Before {
+                                    message_id: before_id,
+                                    limit: 100,
+                                },
+                            )
+                            .await
+                        {
+                            Ok(page) => {
+                                let _ = tx.send(AppEvent::OlderMessagesLoaded {
+                                    channel_id,
+                                    messages: page.messages,
+                                    reached_beginning: page.reached_beginning,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(AppEvent::OlderMessagesLoaded {
+                                    channel_id,
+                                    messages: Vec::new(),
+                                    reached_beginning: false,
+                                });
+                                let _ = tx.send(AppEvent::ErrorNotice(format!(
+                                    "Could not load older history: {err}"
+                                )));
+                            }
+                        }
+                    });
+                }
+            }
+            AppAction::LoadNewerMessages {
+                channel_id,
+                after_id,
+            } => {
+                if let Some(client) = rest_client.clone() {
+                    let tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        match client
+                            .fetch_messages_page(
+                                &channel_id,
+                                MessagePageQuery::After {
+                                    message_id: after_id,
+                                    limit: 100,
+                                },
+                            )
+                            .await
+                        {
+                            Ok(page) => {
+                                let _ = tx.send(AppEvent::NewerMessagesLoaded {
+                                    channel_id,
+                                    messages: page.messages,
+                                    reached_end: page.reached_end,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(AppEvent::NewerMessagesLoaded {
+                                    channel_id,
+                                    messages: Vec::new(),
+                                    reached_end: false,
+                                });
+                                let _ = tx.send(AppEvent::ErrorNotice(format!(
+                                    "Could not load newer messages: {err}"
+                                )));
+                            }
+                        }
+                    });
+                }
+            }
+            AppAction::JumpToMessage {
+                channel_id,
+                message_id,
+            } => {
+                if let Some(client) = rest_client.clone() {
+                    let tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        match client
+                            .fetch_messages_page(
+                                &channel_id,
+                                MessagePageQuery::Around {
+                                    message_id: message_id.clone(),
+                                    limit: 50,
+                                },
+                            )
+                            .await
+                        {
+                            Ok(page) => {
+                                let _ = tx.send(AppEvent::HistoricalJumpLoaded {
+                                    channel_id,
+                                    target_message_id: message_id,
+                                    messages: page.messages,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(AppEvent::ErrorNotice(format!(
+                                    "Jump to message failed: {err}"
+                                )));
+                            }
+                        }
+                    });
+                }
+            }
+            AppAction::SearchHistory {
+                request_id,
+                scope,
+                params,
+            } => {
+                if let Some(client) = rest_client.clone() {
+                    let tx = event_tx.clone();
+                    tokio::spawn(async move {
+                        let idx_tx = tx.clone();
+                        match client
+                            .search_messages(scope, &params, || {
+                                let _ = idx_tx.send(AppEvent::SearchIndexing { request_id });
+                            })
+                            .await
+                        {
+                            Ok(res) => {
+                                let _ = tx.send(AppEvent::SearchResultsLoaded {
+                                    request_id,
+                                    total_results: res.total_results,
+                                    offset: res.offset,
+                                    hits: res.hits,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(AppEvent::SearchFailed {
+                                    request_id,
+                                    error: err.to_string(),
+                                });
                             }
                         }
                     });
